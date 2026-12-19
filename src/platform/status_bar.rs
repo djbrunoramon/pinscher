@@ -2,17 +2,19 @@
 //!
 //! Holds no decisions: `core::bar` decides, this module only reads positions and applies state.
 
-use crate::core::bar::{Divider, Layout, Visibility, collapsed_length};
+use crate::core::bar::{
+    BarSpace, Blocked, ItemPosition, Layout, Screen, safe_collapsed_length, same_screen_layout,
+};
 use crate::core::l10n::{Lang, Text, text};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2_app_kit::{
     NSCellImagePosition, NSEventMask, NSImage, NSScreen, NSStatusBar, NSStatusBarButton,
-    NSStatusItem, NSVariableStatusItemLength,
+    NSStatusItem, NSVariableStatusItemLength, NSWindow,
 };
-use objc2_foundation::{NSSize, NSString};
-use std::cell::RefCell;
+use objc2_foundation::{NSNumber, NSSize, NSString};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// The status items Pinscher owns.
@@ -20,6 +22,8 @@ use std::rc::Rc;
 pub struct StatusBar {
     icon: Retained<NSStatusItem>,
     separator: Retained<NSStatusItem>,
+    thin_width: Cell<Option<f64>>,
+    always_hidden_thin_width: Cell<Option<f64>>,
     always_hidden: Rc<RefCell<Option<Retained<NSStatusItem>>>>,
 }
 
@@ -58,46 +62,109 @@ impl StatusBar {
         Self {
             icon,
             separator,
+            thin_width: Cell::new(None),
+            always_hidden_thin_width: Cell::new(None),
             always_hidden: Rc::new(RefCell::new(None)),
         }
     }
 
-    /// Current left edge of each item on screen, or `None` while either is not on screen.
+    /// Local positions from two visible windows on the same display.
     #[must_use]
     pub fn layout(&self, mtm: MainThreadMarker) -> Option<Layout> {
-        Some(Layout {
-            icon_x: left_edge(&self.icon, mtm)?,
-            separator_x: left_edge(&self.separator, mtm)?,
-        })
+        same_screen_layout(
+            item_position(&self.icon, mtm)?,
+            item_position(&self.separator, mtm)?,
+        )
     }
 
-    /// Width of a collapsed separator for the screen the icon is on.
-    fn collapsed_length(&self, mtm: MainThreadMarker) -> f64 {
-        let width = self
-            .icon
-            .button(mtm)
-            .and_then(|button| button.window())
-            .and_then(|window| window.screen())
-            .map_or(0.0, |screen| screen.frame().size.width);
-        collapsed_length(width)
+    /// Computes the normal divider length from a fresh screen snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason collapse is unsafe when order or geometry is unverified.
+    pub fn collapse_length(&self, mtm: MainThreadMarker) -> Result<f64, Blocked> {
+        self.length_for(mtm, &self.separator, &self.thin_width)
     }
 
-    /// Shows `visibility` by resizing the separator.
-    pub fn apply(&self, mtm: MainThreadMarker, visibility: Visibility) {
-        let collapsed = visibility == Visibility::Collapsed;
-        self.separator.setLength(if collapsed {
-            self.collapsed_length(mtm)
-        } else {
-            NSVariableStatusItemLength
-        });
-        if let Some(button) = self.separator.button(mtm) {
-            // A collapsed separator is a blank spacer; hide its glyph.
-            button.setImagePosition(if collapsed {
-                NSCellImagePosition::NoImage
+    fn length_for(
+        &self,
+        mtm: MainThreadMarker,
+        divider: &NSStatusItem,
+        thin: &Cell<Option<f64>>,
+    ) -> Result<f64, Blocked> {
+        let icon = item_position(&self.icon, mtm);
+        let separator = item_position(divider, mtm);
+        let result = (|| {
+            let icon = icon.ok_or(Blocked::LayoutUnknown)?;
+            let separator = separator.ok_or(Blocked::LayoutUnknown)?;
+            let layout = same_screen_layout(icon, separator).ok_or(Blocked::LayoutUnknown)?;
+            if layout.separator_x >= layout.icon_x {
+                return Err(Blocked::SeparatorRightOfIcon);
+            }
+            let frame = item_window(divider, mtm)
+                .ok_or(Blocked::LayoutUnknown)?
+                .frame();
+            if divider.length().is_sign_negative() {
+                thin.set(Some(frame.size.width));
+            }
+            let width = separator.screen.width.ok_or(Blocked::NoSafeLength)?;
+            let trailing = width - (frame.max().x - separator.screen.x);
+            let screens = NSScreen::screens(mtm);
+            let affected = if NSScreen::screensHaveSeparateSpaces(mtm) {
+                screens
+                    .iter()
+                    .map(|screen| screen_geometry(&screen))
+                    .collect::<Option<Vec<_>>>()
             } else {
-                NSCellImagePosition::ImageOnly
-            });
-        }
+                screens
+                    .firstObject()
+                    .and_then(|screen| screen_geometry(&screen))
+                    .map(|screen| vec![screen])
+            }
+            .ok_or(Blocked::LayoutUnknown)?;
+            if !affected.contains(&separator.screen) {
+                return Err(Blocked::LayoutUnknown);
+            }
+            safe_collapsed_length(
+                &affected
+                    .iter()
+                    .map(|&screen| BarSpace {
+                        screen,
+                        // AppKit exposes our divider's frame on the source bar only.
+                        trailing: (screen == separator.screen).then_some(trailing),
+                    })
+                    .collect::<Vec<_>>(),
+                thin.get().ok_or(Blocked::NoSafeLength)?,
+            )
+            .ok_or(Blocked::NoSafeLength)
+        })();
+        tracing::debug!(
+            icon_screen = icon.map(|item| item.screen.number),
+            separator_screen = separator.map(|item| item.screen.number),
+            screen_width = separator.and_then(|item| item.screen.width),
+            requested_length = result.ok(),
+            reason = ?result.err(),
+            "separator geometry",
+        );
+        result
+    }
+
+    pub fn log_recovery(&self, mtm: MainThreadMarker, reason: Blocked) {
+        let icon = item_position(&self.icon, mtm);
+        let separator = item_position(&self.separator, mtm);
+        tracing::debug!(
+            icon_screen = icon.map(|item| item.screen.number),
+            separator_screen = separator.map(|item| item.screen.number),
+            screen_width = separator.and_then(|item| item.screen.width),
+            requested_length = NSVariableStatusItemLength,
+            ?reason,
+            "recovering expanded menu bar",
+        );
+    }
+
+    /// A length of `None` restores the normal separator.
+    pub fn apply(&self, mtm: MainThreadMarker, length: Option<f64>) {
+        apply_length(&self.separator, mtm, length);
     }
 
     /// Adds or removes the optional divider, preserving its autosaved position.
@@ -117,7 +184,13 @@ impl StatusBar {
             *slot = Some(item);
         } else if !enabled && let Some(item) = slot.take() {
             NSStatusBar::systemStatusBar().removeStatusItem(&item);
+            self.always_hidden_thin_width.set(None);
         }
+    }
+
+    #[must_use]
+    pub fn separator_x(&self, mtm: MainThreadMarker) -> Option<f64> {
+        left_edge(&self.separator, mtm)
     }
 
     #[must_use]
@@ -125,28 +198,37 @@ impl StatusBar {
         left_edge(self.always_hidden.borrow().as_ref()?, mtm)
     }
 
-    /// Applies the core's order-checked divider state.
-    pub fn apply_always_hidden(&self, mtm: MainThreadMarker, state: Divider) {
+    pub fn always_hidden_local_x(&self, mtm: MainThreadMarker) -> Option<f64> {
         let slot = self.always_hidden.borrow();
-        let Some(item) = slot.as_ref() else {
-            return;
-        };
-        let collapsed = state == Divider::Collapsed;
-        let length = if collapsed {
-            self.collapsed_length(mtm)
-        } else {
-            NSVariableStatusItemLength
-        };
-        if (item.length() - length).abs() > f64::EPSILON {
-            item.setLength(length);
-        }
-        if let Some(button) = item.button(mtm) {
-            button.setImagePosition(if collapsed {
-                NSCellImagePosition::NoImage
+        let layout = same_screen_layout(
+            item_position(&self.icon, mtm)?,
+            item_position(slot.as_ref()?, mtm)?,
+        )?;
+        Some(layout.separator_x)
+    }
+
+    /// Applies the core's order-checked divider state.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason collapse is unsafe after restoring the thin divider.
+    pub fn apply_always_hidden(
+        &self,
+        mtm: MainThreadMarker,
+        collapsed: bool,
+    ) -> Result<(), Blocked> {
+        let slot = self.always_hidden.borrow();
+        if let Some(item) = slot.as_ref() {
+            let result = if collapsed {
+                self.length_for(mtm, item, &self.always_hidden_thin_width)
+                    .map(Some)
             } else {
-                NSCellImagePosition::ImageOnly
-            });
+                Ok(None)
+            };
+            apply_length(item, mtm, result.ok().flatten());
+            result?;
         }
+        Ok(())
     }
 
     /// Menu bar and owned item frames in AX's top-left global coordinate space.
@@ -225,10 +307,86 @@ fn set_symbol(button: &NSStatusBarButton, symbol: &str, description: &str) {
     }
 }
 
-fn left_edge(item: &NSStatusItem, mtm: MainThreadMarker) -> Option<f64> {
-    let window = item.button(mtm)?.window()?;
-    if !window.isVisible() {
-        return None;
+fn apply_length(item: &NSStatusItem, mtm: MainThreadMarker, length: Option<f64>) {
+    let requested = length.unwrap_or(NSVariableStatusItemLength);
+    if length_needs_update(item.length(), requested) {
+        item.setLength(requested);
+        if let Some(button) = item.button(mtm) {
+            button.setImagePosition(if length.is_some() {
+                NSCellImagePosition::NoImage
+            } else {
+                NSCellImagePosition::ImageOnly
+            });
+        }
     }
-    Some(window.frame().origin.x)
+}
+
+fn item_window(item: &NSStatusItem, mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
+    let window = item.button(mtm)?.window()?;
+    window.isVisible().then_some(window)
+}
+
+fn item_position(item: &NSStatusItem, mtm: MainThreadMarker) -> Option<ItemPosition> {
+    let window = item_window(item, mtm)?;
+    Some(ItemPosition {
+        screen: screen_geometry(window.screen()?.as_ref())?,
+        x: window.frame().origin.x,
+    })
+}
+
+fn screen_number(screen: &NSScreen) -> Option<u32> {
+    Some(
+        screen
+            .deviceDescription()
+            .objectForKey(&NSString::from_str("NSScreenNumber"))?
+            .downcast::<NSNumber>()
+            .ok()?
+            .unsignedIntValue(),
+    )
+}
+
+fn screen_geometry(screen: &NSScreen) -> Option<Screen> {
+    let frame = screen.frame();
+    let right_area = screen.auxiliaryTopRightArea();
+    Some(Screen {
+        number: screen_number(screen)?,
+        x: frame.origin.x,
+        y: frame.origin.y,
+        width: Some(frame.size.width),
+        usable_left: if screen.safeAreaInsets().top > 0.0 || right_area.size.width > 0.0 {
+            // If the notch is reported without a usable right segment, leave no room.
+            if right_area.size.width > 0.0 {
+                right_area.origin.x
+            } else {
+                frame.max().x
+            }
+        } else {
+            frame.origin.x
+        },
+        scale: screen.backingScaleFactor(),
+    })
+}
+
+fn left_edge(item: &NSStatusItem, mtm: MainThreadMarker) -> Option<f64> {
+    Some(item_window(item, mtm)?.frame().origin.x)
+}
+
+fn length_needs_update(current: f64, requested: f64) -> bool {
+    !current.is_finite() || (current - requested).abs() > f64::EPSILON
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_writes_variable_length_when_current_length_is_invalid() {
+        for current in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(length_needs_update(current, NSVariableStatusItemLength));
+        }
+        assert!(!length_needs_update(
+            NSVariableStatusItemLength,
+            NSVariableStatusItemLength
+        ));
+    }
 }
