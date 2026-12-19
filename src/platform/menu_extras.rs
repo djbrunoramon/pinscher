@@ -3,7 +3,7 @@
 //! AX objects stay in this adapter; callers receive only core items and system error codes.
 
 use crate::core::layout::{RawItem, Rect};
-use crate::core::native_visibility::AppItem;
+use crate::core::native_visibility::AppRead;
 use crate::platform::permissions;
 use objc2_app_kit::NSWorkspace;
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
@@ -52,15 +52,15 @@ pub fn items() -> Vec<RawItem> {
     items
 }
 
-/// Other apps' status items with their bundle id (or none), for native hiding, plus the bundle
-/// ids of apps that did not answer (timeout or error other than "no menu extras"). Never
-/// requests permission. Bundle ids only feed the allow-list and are never logged.
+/// Other apps' status items with their bundle id (or none), for native hiding. An app that did
+/// not answer (timeout or error other than "no menu extras"), or that has an item whose frame
+/// could not be read, comes back incomplete. Never requests permission. Bundle ids only feed the
+/// allow-list and are never logged.
 #[must_use]
-pub fn app_items() -> (Vec<AppItem>, Vec<String>) {
-    let mut items = Vec::new();
-    let mut unread = Vec::new();
+pub fn app_items() -> Vec<AppRead> {
+    let mut apps = Vec::new();
     if !permissions::granted().accessibility {
-        return (items, unread);
+        return apps;
     }
     let own_pid = i32::try_from(std::process::id()).unwrap_or_default();
     for app in NSWorkspace::sharedWorkspace().runningApplications() {
@@ -69,27 +69,31 @@ pub fn app_items() -> (Vec<AppItem>, Vec<String>) {
             continue;
         }
         let bundle = app.bundleIdentifier().map(|id| id.to_string());
-        let children = match children(owner_pid) {
+        let children = match child_reads(owner_pid) {
             Ok(children) => children,
             Err(AXError::NoValue | AXError::AttributeUnsupported | AXError::NotImplemented) => {
                 continue;
             }
             Err(_) => {
-                unread.extend(bundle);
+                apps.push(AppRead {
+                    bundle,
+                    frames: Vec::new(),
+                    complete: false,
+                });
                 continue;
             }
         };
-        items.extend(
-            children
-                .iter()
-                .filter_map(|child| frame(child))
-                .map(|frame| AppItem {
-                    bundle: bundle.clone(),
-                    frame,
-                }),
-        );
+        let frames: Vec<Option<Rect>> = children
+            .iter()
+            .map(|child| child.as_ref().and_then(|child| frame(child)))
+            .collect();
+        apps.push(AppRead {
+            bundle,
+            complete: frames.iter().all(Option::is_some),
+            frames: frames.into_iter().flatten().collect(),
+        });
     }
-    (items, unread)
+    apps
 }
 
 /// Finds the same title within four points of `x` and presses the closest item.
@@ -129,6 +133,12 @@ pub fn press(owner_pid: i32, title: &str, x: f64) -> Result<(), PressError> {
 }
 
 fn children(pid: i32) -> Result<Vec<CFRetained<AXUIElement>>, AXError> {
+    Ok(child_reads(pid)?.into_iter().flatten().collect())
+}
+
+/// Every child of the app's extras menu bar; `None` for one that is not an AX element or did not
+/// accept a messaging timeout.
+fn child_reads(pid: i32) -> Result<Vec<Option<CFRetained<AXUIElement>>>, AXError> {
     // SAFETY: the pid comes from NSRunningApplication or is validated by `press`.
     let app = unsafe { AXUIElement::new_application(pid) };
     timeout(&app)?;
@@ -144,7 +154,7 @@ fn children(pid: i32) -> Result<Vec<CFRetained<AXUIElement>>, AXError> {
     let children = unsafe { children.cast_unchecked::<CFType>() };
     Ok(children
         .iter()
-        .filter_map(|child| {
+        .map(|child| {
             let child = child.downcast::<AXUIElement>().ok()?;
             timeout(&child).ok()?;
             Some(child)

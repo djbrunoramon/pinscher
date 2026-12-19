@@ -103,9 +103,9 @@ impl AppDelegate {
             return Some(self.ivars().bar.borrow().visibility() == visibility);
         }
         // Positions are read now, while nothing is hidden.
-        let (items, unread) = menu_extras::app_items();
+        let apps = menu_extras::app_items();
         let geometry = status.native_geometry(mtm);
-        let hold = policy::allow_list(&items, geometry.as_ref(), &engine::own_bundle(), &unread)
+        let hold = policy::allow_list(&apps, geometry.as_ref(), &engine::own_bundle())
             .and_then(|hold| Ok((hold, geometry.clone().ok_or(Refusal::InvalidBoundary)?)));
         let (hold, geometry) = match hold {
             Ok(decided) => decided,
@@ -123,19 +123,22 @@ impl AppDelegate {
                         return Some(false);
                     }
                 }
-                if refusal == Refusal::UnnamedVisibleItem {
+                if matches!(
+                    refusal,
+                    Refusal::UnnamedVisibleItem | Refusal::UnnamedPartialRead
+                ) {
                     self.set_warning(Text::WarningNativeUnnamedItem);
                 }
                 self.recover_native_expanded();
                 return Some(false);
             }
         };
-        if policy::split_apps(&items, Some(&geometry)) > 0 {
+        if policy::split_apps(&apps, Some(&geometry)) > 0 {
             self.set_warning(Text::WarningNativeSplitApps);
         }
         tracing::debug!(
-            items = items.len(),
-            unread = unread.len(),
+            apps = apps.len(),
+            incomplete = apps.iter().filter(|app| !app.complete).count(),
             allowed = hold.bundles.len(),
             "native hold"
         );

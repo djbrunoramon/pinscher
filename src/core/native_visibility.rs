@@ -80,13 +80,15 @@ pub fn mode(env: Environment) -> Mode {
     Mode::Separator(fallback)
 }
 
-/// A status item of another app, read through Accessibility while nothing is hidden.
+/// Another app's status items, read through Accessibility while nothing is hidden.
 #[derive(Debug, Clone, PartialEq)]
-pub struct AppItem {
-    /// Owner's bundle identifier, or `None` when the owner has none.
+pub struct AppRead {
+    /// The app's bundle identifier, or `None` when it has none.
     pub bundle: Option<String>,
-    /// Frame in Accessibility's global coordinates (origin top-left).
-    pub frame: Rect,
+    /// Item frames in Accessibility's global coordinates (origin top-left).
+    pub frames: Vec<Rect>,
+    /// False when the app or one of its items did not answer, so some sides are unknown.
+    pub complete: bool,
 }
 
 /// Where each display's menu bar and Pinscher's separator are, in Accessibility's global
@@ -118,6 +120,9 @@ pub enum Refusal {
     ItemOffBar,
     /// An item on the visible side has no usable bundle id, so it cannot be kept visible.
     UnnamedVisibleItem,
+    /// An app could not be read completely and has no usable bundle id, so it cannot be kept
+    /// visible.
+    UnnamedPartialRead,
     /// Pinscher's own bundle id is unusable; its icon could disappear.
     InvalidOwnBundle,
     /// No other app's item was read, so the read probably failed.
@@ -186,35 +191,33 @@ fn side(frame: &Rect, geometry: &Geometry, separator_bar: usize) -> Result<Optio
 
 /// Builds the allow-list: every app with at least one item that must stay visible on any bar
 /// stays visible (the most visible side wins), and so do macOS's own items, Pinscher itself and
-/// every app in `unread` (apps that did not answer Accessibility, whose side is unknown). Only
-/// items on the bar that shows the separator can be hidden.
+/// every app that was not read completely (some sides unknown). Only items on the bar that shows
+/// the separator can be hidden.
 ///
 /// # Errors
 /// Returns a [`Refusal`] when the geometry is unknown, nothing was read or a visible item cannot
 /// be named.
 pub fn allow_list(
-    items: &[AppItem],
+    apps: &[AppRead],
     geometry: Option<&Geometry>,
     own_bundle: &str,
-    unread: &[String],
 ) -> Result<Hold, Refusal> {
     let separator = separator_bar(geometry)?;
     let geometry = geometry.ok_or(Refusal::InvalidBoundary)?;
     let own = usable(Some(own_bundle)).ok_or(Refusal::InvalidOwnBundle)?;
-    if items.is_empty() {
+    if apps.iter().all(|app| app.frames.is_empty()) {
         return Err(Refusal::NoItems);
     }
     let mut bundles = vec![own.to_owned()];
-    bundles.extend(
-        unread
-            .iter()
-            .filter_map(|bundle| usable(Some(bundle)))
-            .map(str::to_owned),
-    );
-    for item in items {
-        let side = side(&item.frame, geometry, separator)?;
-        let bundle = usable(item.bundle.as_deref());
-        if side == Some(Side::Visible) {
+    for app in apps {
+        let mut visible = false;
+        for frame in &app.frames {
+            visible |= side(frame, geometry, separator)? == Some(Side::Visible);
+        }
+        let bundle = usable(app.bundle.as_deref());
+        if !app.complete {
+            bundles.push(bundle.ok_or(Refusal::UnnamedPartialRead)?.to_owned());
+        } else if visible {
             bundles.push(bundle.ok_or(Refusal::UnnamedVisibleItem)?.to_owned());
         } else if let Some(bundle) = bundle.filter(|bundle| is_system(bundle)) {
             bundles.push(bundle.to_owned());
@@ -231,7 +234,7 @@ pub fn allow_list(
 /// Number of apps with icons on both sides. macOS hides an app's icons together, so these stay
 /// visible as a whole; the UI says so.
 #[must_use]
-pub fn split_apps(items: &[AppItem], geometry: Option<&Geometry>) -> usize {
+pub fn split_apps(apps: &[AppRead], geometry: Option<&Geometry>) -> usize {
     let Ok(separator) = separator_bar(geometry) else {
         return 0;
     };
@@ -240,15 +243,16 @@ pub fn split_apps(items: &[AppItem], geometry: Option<&Geometry>) -> usize {
     };
     let mut hidden = Vec::new();
     let mut visible = Vec::new();
-    for item in items {
-        let Some(bundle) = usable(item.bundle.as_deref()).filter(|bundle| !is_system(bundle))
-        else {
+    for app in apps {
+        let Some(bundle) = usable(app.bundle.as_deref()).filter(|bundle| !is_system(bundle)) else {
             continue;
         };
-        match side(&item.frame, geometry, separator) {
-            Ok(Some(Side::Hidden)) => hidden.push(bundle),
-            Ok(Some(Side::Visible)) => visible.push(bundle),
-            _ => {}
+        for frame in &app.frames {
+            match side(frame, geometry, separator) {
+                Ok(Some(Side::Hidden)) => hidden.push(bundle),
+                Ok(Some(Side::Visible)) => visible.push(bundle),
+                _ => {}
+            }
         }
     }
     hidden.sort_unstable();
@@ -597,14 +601,23 @@ mod tests {
         }
     }
 
-    fn item(bundle: &str, x: f64) -> AppItem {
+    fn item(bundle: &str, x: f64) -> AppRead {
         item_at(bundle, x, 2.0)
     }
 
-    fn item_at(bundle: &str, x: f64, y: f64) -> AppItem {
-        AppItem {
+    fn item_at(bundle: &str, x: f64, y: f64) -> AppRead {
+        AppRead {
             bundle: Some(bundle.to_owned()),
-            frame: frame(x, y),
+            frames: vec![frame(x, y)],
+            complete: true,
+        }
+    }
+
+    fn partial(bundle: Option<&str>, frames: Vec<Rect>) -> AppRead {
+        AppRead {
+            bundle: bundle.map(str::to_owned),
+            frames,
+            complete: false,
         }
     }
 
@@ -677,37 +690,83 @@ mod tests {
             item("com.example.left", 100.0),
             item("com.example.right", 900.0),
         ];
-        let hold = allow_list(&items, Some(&geo(500.0)), OWN, &[]).unwrap();
+        let hold = allow_list(&items, Some(&geo(500.0)), OWN).unwrap();
         assert_eq!(hold.bundles, ["com.example.right", OWN]);
         assert_eq!(hold.system_items, (0..64).collect::<Vec<_>>());
     }
 
     #[test]
     fn pinscher_is_always_allowed() {
-        let hold = allow_list(
-            &[item("com.example.left", 1.0)],
-            Some(&geo(500.0)),
-            OWN,
-            &[],
-        )
-        .unwrap();
+        let hold = allow_list(&[item("com.example.left", 1.0)], Some(&geo(500.0)), OWN).unwrap();
         assert_eq!(hold.bundles, [OWN]);
     }
 
     #[test]
     fn refuses_when_nothing_was_read() {
         assert_eq!(
-            allow_list(&[], Some(&geo(500.0)), OWN, &[]),
+            allow_list(&[], Some(&geo(500.0)), OWN),
             Err(Refusal::NoItems)
         );
     }
 
     #[test]
     fn apps_that_did_not_answer_stay_visible() {
-        let items = [item("com.example.left", 1.0)];
-        let unread = ["com.example.silent".to_owned(), String::new()];
-        let hold = allow_list(&items, Some(&geo(500.0)), OWN, &unread).unwrap();
+        let apps = [
+            item("com.example.left", 1.0),
+            partial(Some("com.example.silent"), vec![]),
+        ];
+        let hold = allow_list(&apps, Some(&geo(500.0)), OWN).unwrap();
         assert_eq!(hold.bundles, ["com.example.silent", OWN]);
+    }
+
+    #[test]
+    fn a_partly_read_app_stays_visible_next_to_a_healthy_one() {
+        // One item answered on the hidden side, another timed out: its side is unknown.
+        let apps = [
+            item("com.example.healthy", 100.0),
+            item("com.example.shown", 900.0),
+            partial(Some("com.example.partial"), vec![frame(100.0, 2.0)]),
+        ];
+        let hold = allow_list(&apps, Some(&geo(500.0)), OWN).unwrap();
+        assert_eq!(
+            hold.bundles,
+            ["com.example.partial", "com.example.shown", OWN]
+        );
+    }
+
+    #[test]
+    fn a_partly_read_app_without_a_name_refuses() {
+        let healthy = item("com.example.healthy", 900.0);
+        let child_failed = partial(None, vec![frame(100.0, 2.0)]);
+        assert_eq!(
+            allow_list(&[healthy.clone(), child_failed], Some(&geo(500.0)), OWN),
+            Err(Refusal::UnnamedPartialRead)
+        );
+        let parent_failed = partial(None, vec![]);
+        assert_eq!(
+            allow_list(&[healthy.clone(), parent_failed], Some(&geo(500.0)), OWN),
+            Err(Refusal::UnnamedPartialRead)
+        );
+        let empty_name = partial(Some(""), vec![]);
+        assert_eq!(
+            allow_list(&[healthy, empty_name], Some(&geo(500.0)), OWN),
+            Err(Refusal::UnnamedPartialRead)
+        );
+    }
+
+    #[test]
+    fn apps_without_items_are_ignored() {
+        let none = AppRead {
+            bundle: Some("com.example.none".to_owned()),
+            frames: vec![],
+            complete: true,
+        };
+        let hold = allow_list(
+            &[item("com.example.left", 1.0), none],
+            Some(&geo(500.0)),
+            OWN,
+        );
+        assert_eq!(hold.unwrap().bundles, [OWN]);
     }
 
     #[test]
@@ -716,7 +775,7 @@ mod tests {
             item("com.apple.controlcenter", 100.0),
             item("com.apple.systemuiserver", 900.0),
         ];
-        let hold = allow_list(&items, Some(&geo(500.0)), OWN, &[]).unwrap();
+        let hold = allow_list(&items, Some(&geo(500.0)), OWN).unwrap();
         assert!(hold.bundles.contains(&"com.apple.controlcenter".to_owned()));
         assert!(
             hold.bundles
@@ -735,7 +794,7 @@ mod tests {
             item("com.example.multi", 100.0),
             item("com.example.multi", 900.0),
         ];
-        let hold = allow_list(&items, Some(&geo(500.0)), OWN, &[]).unwrap();
+        let hold = allow_list(&items, Some(&geo(500.0)), OWN).unwrap();
         assert_eq!(hold.bundles, ["com.example.multi", OWN]);
         assert_eq!(split_apps(&items, Some(&geo(500.0))), 1);
     }
@@ -759,7 +818,6 @@ mod tests {
             &[item("com.example.b", 900.0), item("com.example.a", 950.0)],
             Some(&geo(500.0)),
             OWN,
-            &[],
         );
         let other = allow_list(
             &[
@@ -769,48 +827,47 @@ mod tests {
             ],
             Some(&geo(500.0)),
             OWN,
-            &[],
         );
         assert_eq!(one, other);
     }
 
     #[test]
     fn refuses_when_a_visible_item_cannot_be_named() {
-        let items = [AppItem {
+        let items = [AppRead {
             bundle: None,
-            frame: frame(900.0, 2.0),
+            frames: vec![frame(900.0, 2.0)],
+            complete: true,
         }];
         assert_eq!(
-            allow_list(&items, Some(&geo(500.0)), OWN, &[]),
+            allow_list(&items, Some(&geo(500.0)), OWN),
             Err(Refusal::UnnamedVisibleItem)
         );
         let empty = [item("", 900.0)];
         assert_eq!(
-            allow_list(&empty, Some(&geo(500.0)), OWN, &[]),
+            allow_list(&empty, Some(&geo(500.0)), OWN),
             Err(Refusal::UnnamedVisibleItem)
         );
         let control = [item("com.example\u{0}evil", 900.0)];
         assert_eq!(
-            allow_list(&control, Some(&geo(500.0)), OWN, &[]),
+            allow_list(&control, Some(&geo(500.0)), OWN),
             Err(Refusal::UnnamedVisibleItem)
         );
         let long = [item(&"a".repeat(300), 900.0)];
         assert_eq!(
-            allow_list(&long, Some(&geo(500.0)), OWN, &[]),
+            allow_list(&long, Some(&geo(500.0)), OWN),
             Err(Refusal::UnnamedVisibleItem)
         );
     }
 
     #[test]
     fn unnamed_items_on_the_hidden_side_are_simply_hidden() {
-        let items = [AppItem {
+        let items = [AppRead {
             bundle: None,
-            frame: frame(100.0, 2.0),
+            frames: vec![frame(100.0, 2.0)],
+            complete: true,
         }];
         assert_eq!(
-            allow_list(&items, Some(&geo(500.0)), OWN, &[])
-                .unwrap()
-                .bundles,
+            allow_list(&items, Some(&geo(500.0)), OWN).unwrap().bundles,
             [OWN]
         );
     }
@@ -818,39 +875,31 @@ mod tests {
     #[test]
     fn refuses_unknown_geometry() {
         let items = [item("com.example.a", 1.0)];
-        assert_eq!(
-            allow_list(&items, None, OWN, &[]),
-            Err(Refusal::InvalidBoundary)
-        );
+        assert_eq!(allow_list(&items, None, OWN), Err(Refusal::InvalidBoundary));
         let mut nan = geo(500.0);
         nan.separator.x = f64::NAN;
         assert_eq!(
-            allow_list(&items, Some(&nan), OWN, &[]),
+            allow_list(&items, Some(&nan), OWN),
             Err(Refusal::InvalidBoundary)
         );
         let mut no_bars = geo(500.0);
         no_bars.bars.clear();
         assert_eq!(
-            allow_list(&items, Some(&no_bars), OWN, &[]),
+            allow_list(&items, Some(&no_bars), OWN),
             Err(Refusal::InvalidBoundary)
         );
         let mut infinite_bar = geo(500.0);
         infinite_bar.bars.push(bar(f64::INFINITY, 0.0, 10.0));
         assert_eq!(
-            allow_list(&items, Some(&infinite_bar), OWN, &[]),
+            allow_list(&items, Some(&infinite_bar), OWN),
             Err(Refusal::InvalidBoundary)
         );
         assert_eq!(
-            allow_list(
-                &[item("com.example.a", f64::NAN)],
-                Some(&geo(500.0)),
-                OWN,
-                &[]
-            ),
+            allow_list(&[item("com.example.a", f64::NAN)], Some(&geo(500.0)), OWN),
             Err(Refusal::InvalidPosition)
         );
         assert_eq!(
-            allow_list(&items, Some(&geo(500.0)), "", &[]),
+            allow_list(&items, Some(&geo(500.0)), ""),
             Err(Refusal::InvalidOwnBundle)
         );
     }
@@ -860,7 +909,7 @@ mod tests {
         let mut lost = geo(500.0);
         lost.separator.y = 400.0;
         assert_eq!(
-            allow_list(&[item("com.example.a", 1.0)], Some(&lost), OWN, &[]),
+            allow_list(&[item("com.example.a", 1.0)], Some(&lost), OWN),
             Err(Refusal::InvalidBoundary)
         );
     }
@@ -872,7 +921,7 @@ mod tests {
             item_at("com.example.b", 100.0, 400.0),
         ];
         assert_eq!(
-            allow_list(&items, Some(&geo(500.0)), OWN, &[]),
+            allow_list(&items, Some(&geo(500.0)), OWN),
             Err(Refusal::ItemOffBar)
         );
     }
@@ -899,7 +948,7 @@ mod tests {
             item("com.example.hidden", 100.0),
             item("com.example.shown", 900.0),
         ];
-        let hold = allow_list(&items, Some(&geometry), OWN, &[]).unwrap();
+        let hold = allow_list(&items, Some(&geometry), OWN).unwrap();
         assert_eq!(
             hold.bundles,
             ["com.example.external", "com.example.shown", OWN]
@@ -913,7 +962,7 @@ mod tests {
             item_at("com.example.external", 2000.0, 2.0),
             item("com.example.hidden", 100.0),
         ];
-        let hold = allow_list(&items, Some(&geometry), OWN, &[]).unwrap();
+        let hold = allow_list(&items, Some(&geometry), OWN).unwrap();
         assert_eq!(hold.bundles, ["com.example.external", OWN]);
     }
 
@@ -926,7 +975,7 @@ mod tests {
             item_at("com.example.hidden", 2000.0, 2.0),
             item_at("com.example.shown", 2300.0, 2.0),
         ];
-        let hold = allow_list(&items, Some(&geometry), OWN, &[]).unwrap();
+        let hold = allow_list(&items, Some(&geometry), OWN).unwrap();
         assert_eq!(
             hold.bundles,
             ["com.example.builtin", "com.example.shown", OWN]
@@ -941,7 +990,7 @@ mod tests {
             item_at("com.example.above", 100.0, -1078.0),
             item("com.example.hidden", 100.0),
         ];
-        let hold = allow_list(&items, Some(&geometry), OWN, &[]).unwrap();
+        let hold = allow_list(&items, Some(&geometry), OWN).unwrap();
         assert_eq!(hold.bundles, ["com.example.above", OWN]);
     }
 
@@ -952,7 +1001,7 @@ mod tests {
             item("com.example.both", 100.0),
             item_at("com.example.both", -300.0, 2.0),
         ];
-        let hold = allow_list(&items, Some(&geometry), OWN, &[]).unwrap();
+        let hold = allow_list(&items, Some(&geometry), OWN).unwrap();
         assert_eq!(hold.bundles, ["com.example.both", OWN]);
         assert_eq!(split_apps(&items, Some(&geometry)), 1);
     }
@@ -972,7 +1021,7 @@ mod tests {
             item("com.example.left", -2400.0),
             item("com.example.right", -300.0),
         ];
-        let hold = allow_list(&items, Some(&geometry), OWN, &[]).unwrap();
+        let hold = allow_list(&items, Some(&geometry), OWN).unwrap();
         assert_eq!(hold.bundles, ["com.example.right", OWN]);
     }
 
