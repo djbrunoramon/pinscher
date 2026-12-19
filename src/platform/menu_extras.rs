@@ -52,9 +52,10 @@ pub fn items() -> Vec<RawItem> {
     items
 }
 
-/// Other apps' status items with their bundle id (or none), for native hiding. An app that did
-/// not answer (timeout or error other than "no menu extras"), or that has an item whose frame
-/// could not be read, comes back incomplete. Never requests permission. Bundle ids only feed the
+/// Other apps' status items with their bundle id (or none), for native hiding. Only an app whose
+/// first read says it has no extras menu bar is left out. An app that did not answer (timeout, or
+/// any error once its extras menu bar was found), or that has an item whose frame could not be
+/// read, comes back incomplete. Never requests permission. Bundle ids only feed the
 /// allow-list and are never logged.
 #[must_use]
 pub fn app_items() -> Vec<AppRead> {
@@ -73,31 +74,9 @@ pub fn app_items() -> Vec<AppRead> {
             .bundleURL()
             .and_then(|url| url.path())
             .map(|path| path.to_string());
-        let children = match child_reads(owner_pid) {
-            Ok(children) => children,
-            Err(AXError::NoValue | AXError::AttributeUnsupported | AXError::NotImplemented) => {
-                continue;
-            }
-            Err(_) => {
-                apps.push(AppRead {
-                    bundle,
-                    path,
-                    frames: Vec::new(),
-                    complete: false,
-                });
-                continue;
-            }
-        };
-        let frames: Vec<Option<Rect>> = children
-            .iter()
-            .map(|child| child.as_ref().and_then(|child| frame(child)))
-            .collect();
-        apps.push(AppRead {
-            bundle,
-            path,
-            complete: frames.iter().all(Option::is_some),
-            frames: frames.into_iter().flatten().collect(),
-        });
+        if let Some(read) = app_read(&Ax, &ax_app(owner_pid), bundle, path) {
+            apps.push(read);
+        }
     }
     apps
 }
@@ -139,33 +118,131 @@ pub fn press(owner_pid: i32, title: &str, x: f64) -> Result<(), PressError> {
 }
 
 fn children(pid: i32) -> Result<Vec<CFRetained<AXUIElement>>, AXError> {
-    Ok(child_reads(pid)?.into_iter().flatten().collect())
+    let reads = extras_children(&Ax, &ax_app(pid)).map_err(ExtrasError::code)?;
+    Ok(reads.into_iter().flatten().collect())
+}
+
+fn ax_app(pid: i32) -> CFRetained<AXUIElement> {
+    // SAFETY: the pid comes from NSRunningApplication or is validated by `press`.
+    unsafe { AXUIElement::new_application(pid) }
+}
+
+/// Why an app's extras menu bar could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtrasError {
+    /// The app has no extras menu bar: only the first read (`AXExtrasMenuBar`) can say so.
+    Absent(AXError),
+    /// A read failed, so the app may have items whose side is unknown.
+    Failed(AXError),
+}
+
+impl ExtrasError {
+    fn code(self) -> AXError {
+        match self {
+            Self::Absent(code) | Self::Failed(code) => code,
+        }
+    }
+}
+
+/// The Accessibility reads behind [`app_read`], so tests can feed fake answers.
+trait ExtrasSource {
+    type Element;
+    fn timeout(&self, element: &Self::Element) -> Result<(), AXError>;
+    fn extras_bar(&self, app: &Self::Element) -> Result<Self::Element, AXError>;
+    /// Every child of the bar; `None` for one that is not an AX element.
+    fn children(&self, bar: &Self::Element) -> Result<Vec<Option<Self::Element>>, AXError>;
+    fn frame(&self, element: &Self::Element) -> Option<Rect>;
+}
+
+/// The real Accessibility reads.
+struct Ax;
+
+impl ExtrasSource for Ax {
+    type Element = CFRetained<AXUIElement>;
+
+    fn timeout(&self, element: &Self::Element) -> Result<(), AXError> {
+        timeout(element)
+    }
+
+    fn extras_bar(&self, app: &Self::Element) -> Result<Self::Element, AXError> {
+        attribute(app, "AXExtrasMenuBar")?
+            .downcast::<AXUIElement>()
+            .map_err(|_| AXError::Failure)
+    }
+
+    fn children(&self, bar: &Self::Element) -> Result<Vec<Option<Self::Element>>, AXError> {
+        let children = attribute(bar, "AXChildren")?
+            .downcast::<CFArray>()
+            .map_err(|_| AXError::Failure)?;
+        // SAFETY: Accessibility attribute arrays contain CFTypes. Each child's AX type is checked
+        // below before use; retaining them keeps them alive after the array is released.
+        let children = unsafe { children.cast_unchecked::<CFType>() };
+        Ok(children
+            .iter()
+            .map(|child| child.downcast::<AXUIElement>().ok())
+            .collect())
+    }
+
+    fn frame(&self, element: &Self::Element) -> Option<Rect> {
+        frame(element)
+    }
 }
 
 /// Every child of the app's extras menu bar; `None` for one that is not an AX element or did not
 /// accept a messaging timeout.
-fn child_reads(pid: i32) -> Result<Vec<Option<CFRetained<AXUIElement>>>, AXError> {
-    // SAFETY: the pid comes from NSRunningApplication or is validated by `press`.
-    let app = unsafe { AXUIElement::new_application(pid) };
-    timeout(&app)?;
-    let extras = attribute(&app, "AXExtrasMenuBar")?
-        .downcast::<AXUIElement>()
-        .map_err(|_| AXError::Failure)?;
-    timeout(&extras)?;
-    let children = attribute(&extras, "AXChildren")?
-        .downcast::<CFArray>()
-        .map_err(|_| AXError::Failure)?;
-    // SAFETY: Accessibility attribute arrays contain CFTypes. Each child's AX type is checked
-    // below before use; retaining them keeps them alive after the array is released.
-    let children = unsafe { children.cast_unchecked::<CFType>() };
+fn extras_children<S: ExtrasSource>(
+    source: &S,
+    app: &S::Element,
+) -> Result<Vec<Option<S::Element>>, ExtrasError> {
+    source.timeout(app).map_err(ExtrasError::Failed)?;
+    let extras = source.extras_bar(app).map_err(|code| match code {
+        AXError::NoValue | AXError::AttributeUnsupported | AXError::NotImplemented => {
+            ExtrasError::Absent(code)
+        }
+        code => ExtrasError::Failed(code),
+    })?;
+    source.timeout(&extras).map_err(ExtrasError::Failed)?;
+    let children = source.children(&extras).map_err(ExtrasError::Failed)?;
     Ok(children
-        .iter()
+        .into_iter()
         .map(|child| {
-            let child = child.downcast::<AXUIElement>().ok()?;
-            timeout(&child).ok()?;
+            let child = child?;
+            source.timeout(&child).ok()?;
             Some(child)
         })
         .collect())
+}
+
+/// One app's read for native hiding: `None` when it has no extras menu bar, incomplete when any
+/// read failed or an item's frame could not be read.
+fn app_read<S: ExtrasSource>(
+    source: &S,
+    app: &S::Element,
+    bundle: Option<String>,
+    path: Option<String>,
+) -> Option<AppRead> {
+    let children = match extras_children(source, app) {
+        Ok(children) => children,
+        Err(ExtrasError::Absent(_)) => return None,
+        Err(ExtrasError::Failed(_)) => {
+            return Some(AppRead {
+                bundle,
+                path,
+                frames: Vec::new(),
+                complete: false,
+            });
+        }
+    };
+    let frames: Vec<Option<Rect>> = children
+        .iter()
+        .map(|child| child.as_ref().and_then(|child| source.frame(child)))
+        .collect();
+    Some(AppRead {
+        bundle,
+        path,
+        complete: frames.iter().all(Option::is_some),
+        frames: frames.into_iter().flatten().collect(),
+    })
 }
 
 fn timeout(element: &AXUIElement) -> Result<(), AXError> {
@@ -230,4 +307,137 @@ fn frame(element: &AXUIElement) -> Option<Rect> {
         width: dimensions.width,
         height: dimensions.height,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One app's fake answers: the `AXExtrasMenuBar` read, then the `AXChildren` read.
+    type FakeApp = (Result<(), AXError>, Result<Vec<Option<Rect>>, AXError>);
+
+    struct FakeAx {
+        apps: Vec<FakeApp>,
+    }
+
+    #[derive(Debug, Clone)]
+    enum Element {
+        App(usize),
+        Bar(usize),
+        Item(Option<Rect>),
+    }
+
+    impl ExtrasSource for FakeAx {
+        type Element = Element;
+
+        fn timeout(&self, _element: &Element) -> Result<(), AXError> {
+            Ok(())
+        }
+
+        fn extras_bar(&self, app: &Element) -> Result<Element, AXError> {
+            let Element::App(index) = app else {
+                return Err(AXError::Failure);
+            };
+            self.apps[*index].0.map(|()| Element::Bar(*index))
+        }
+
+        fn children(&self, bar: &Element) -> Result<Vec<Option<Element>>, AXError> {
+            let Element::Bar(index) = bar else {
+                return Err(AXError::Failure);
+            };
+            self.apps[*index]
+                .1
+                .clone()
+                .map(|frames| frames.into_iter().map(|f| Some(Element::Item(f))).collect())
+        }
+
+        fn frame(&self, element: &Element) -> Option<Rect> {
+            match element {
+                Element::Item(frame) => *frame,
+                _ => None,
+            }
+        }
+    }
+
+    fn item() -> Rect {
+        Rect {
+            x: 100.0,
+            y: 0.0,
+            width: 20.0,
+            height: 20.0,
+        }
+    }
+
+    fn reads(source: &FakeAx) -> Vec<Option<AppRead>> {
+        (0..source.apps.len())
+            .map(|index| {
+                app_read(
+                    source,
+                    &Element::App(index),
+                    Some(format!("com.example.app{index}")),
+                    None,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_a_missing_extras_bar_means_no_items() {
+        for code in [
+            AXError::NoValue,
+            AXError::AttributeUnsupported,
+            AXError::NotImplemented,
+        ] {
+            let source = FakeAx {
+                apps: vec![
+                    (Ok(()), Ok(vec![Some(item())])),
+                    (Err(code), Ok(Vec::new())),
+                ],
+            };
+            let reads = reads(&source);
+            assert!(reads[0].as_ref().is_some_and(|read| read.complete));
+            assert_eq!(reads[1], None, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_children_read_keeps_the_app_as_incomplete() {
+        for code in [
+            AXError::NoValue,
+            AXError::AttributeUnsupported,
+            AXError::NotImplemented,
+            AXError::CannotComplete,
+        ] {
+            let source = FakeAx {
+                apps: vec![(Ok(()), Ok(vec![Some(item())])), (Ok(()), Err(code))],
+            };
+            let reads = reads(&source);
+            assert!(reads[0].as_ref().is_some_and(|read| read.complete));
+            let failed = reads[1].as_ref().expect("app must be kept");
+            assert!(!failed.complete, "{code:?}");
+            assert_eq!(failed.bundle.as_deref(), Some("com.example.app1"));
+        }
+    }
+
+    #[test]
+    fn a_failed_extras_bar_read_other_than_absent_is_incomplete() {
+        let source = FakeAx {
+            apps: vec![(Err(AXError::CannotComplete), Ok(Vec::new()))],
+        };
+        assert!(
+            reads(&source)[0]
+                .as_ref()
+                .is_some_and(|read| !read.complete)
+        );
+    }
+
+    #[test]
+    fn an_unreadable_item_frame_makes_the_app_incomplete() {
+        let source = FakeAx {
+            apps: vec![(Ok(()), Ok(vec![Some(item()), None]))],
+        };
+        let read = reads(&source)[0].clone().unwrap();
+        assert!(!read.complete);
+        assert_eq!(read.frames, vec![item()]);
+    }
 }
