@@ -38,22 +38,26 @@ Esta seção é o roteiro do dono para a [ocultação nativa](risco-api-privada.
 
 1. Gere o app com `./scripts/bundle.sh` e substitua `/Applications/Pinscher.app` por `dist/Pinscher.app` (guarde a cópia anterior para o rollback). Não deixe outra cópia com o mesmo bundle id em outro lugar. Fora de `/Applications`, ou com outra cópia preferida pelo macOS, o modo nativo fica desligado de propósito: medido neste Mac, o macOS oculta até o próprio ícone de apps permitidos fora de `/Applications`.
 2. Encerre qualquer outra cópia do Pinscher. Abra o novo app.
-3. Em Ajustes › Avançado, confira que "Ocultar apps de forma nativa no macOS 27" está marcado. Se a nota pedir Acessibilidade, use "Abrir Ajustes do Sistema" e conceda a permissão ao Pinscher. Volte aos Ajustes: a nota deve dizer "A ocultação nativa está ativa."
-4. No modo expandido, com ⌘ arrastado, deixe à direita do separador ao menos um app de terceiro que deve ficar visível, à esquerda ao menos dois que devem sumir e, se possível, um app com dois ícones dos dois lados.
-5. Para logs: `/usr/bin/log stream --level debug --predicate 'subsystem == "io.github.djbrunoramon.pinscher"'`. Procure `hiding mode`, `native hold` (contagens), `native hiding refused` e `native hiding failed`. Para ver o lado do sistema: `/usr/bin/log stream --info --predicate 'process == "MenuBarAgent" AND category == "visibilityRestriction"'`.
+3. Em Ajustes › Avançado, leia o aviso e marque "Ocultar apps de forma nativa no macOS 27" (vem desmarcado; uma config antiga com `native_hiding = true` não conta). Se a nota pedir Acessibilidade, use "Abrir Ajustes do Sistema" e conceda a permissão ao Pinscher. Volte aos Ajustes: a nota deve dizer "A ocultação nativa está ativa."
+4. No modo expandido, com ⌘ arrastado, deixe à direita do separador ao menos um app de terceiro que deve ficar visível, à esquerda ao menos dois que devem sumir e, se possível, um app com dois ícones dos dois lados. Os apps que devem ficar visíveis precisam estar em `/Applications`; um app visível fora dela faz o Pinscher recusar e avisar.
+5. Para logs: `/usr/bin/log stream --level debug --predicate 'subsystem == "io.github.djbrunoramon.pinscher"'`. Procure `hiding mode`, `native hold` (contagens, inclusive `incomplete`), `native hiding refused` (com o motivo: `ItemOffBar`, `InvalidBoundary`, `UnnamedPartialRead`, `VisibleAppOutsideApplications`…), `display arrangement changed while hiding natively`, `native hiding failed` e `native restriction could not be released`. Para ver o lado do sistema: `/usr/bin/log stream --info --predicate 'process == "MenuBarAgent" AND category == "visibilityRestriction"'`.
 
 ### Matriz
 
 Para cada linha, recolha e expanda por clique e por ⌥⌘P. Marque em **cada barra**: os apps à esquerda somem, os da direita ficam, o Pinscher fica, o relógio fica, a ordem volta ao expandir.
 
+O código decide o lado só na barra que mostra o separador. Um app cujo item o Pinscher lê em outra barra fica visível em todas as barras, porque a restrição é por app. Se a Acessibilidade informar itens em mais de uma barra, espere menos apps ocultos, nunca um app da direita sumindo. Anote em que barra o separador estava ao recolher.
+
 | Configuração | O que observar |
 |---|---|
 | Só a tela interna | Controle. App com menus curtos e longos. No notch, nada à direita do separador pode sumir. |
-| Interna + externa, Spaces separados **ligado** | Recolha a partir de cada barra. Troque o Space de uma tela com a barra recolhida: as duas barras devem continuar com os mesmos apps ocultos. |
+| Interna + externa, Spaces separados **ligado** | Recolha a partir de cada barra. Troque o Space de uma tela com a barra recolhida: se o separador continuar na mesma barra, os mesmos apps seguem ocultos; se ele passar para a outra barra, tudo deve voltar a aparecer (log `display arrangement changed`). |
+| Externo à esquerda, à direita e acima da interna | Em cada posição, um app à direita do separador nunca some, e um app lido na barra sem o separador fica visível. Compare com os testes `items_on_an_external_display_*`. |
 | Interna + externa, Spaces separados **desligado** | A barra aparece numa tela só; os apps ocultos devem sumir nela e não reaparecer ao mover janelas. |
 | Telas de larguras diferentes (ex.: 1.512 e 2.560 pt) | Nenhum app à esquerda pode aparecer na tela larga; nenhum app à direita pode sumir na estreita. Este é o caso que o separador não resolve. |
 | Externo principal, depois interno principal | Repita recolher e expandir em cada caso. |
-| Conectar e desconectar com a barra recolhida | Depois da mudança, antes de clicar, os mesmos apps devem continuar ocultos nas barras presentes. Expandir deve mostrar tudo. |
+| Conectar, desconectar ou mover uma tela com a barra recolhida | Depois da mudança, antes de clicar, todos os ícones devem voltar (o arranjo mudou). Recolher de novo deve ler o novo arranjo. |
+| App visível instalado fora de `/Applications` (ex.: `~/Applications`) | Recolher não oculta nada e o menu avisa. |
 | App com ícones dos dois lados | O app inteiro fica visível e o menu do Pinscher avisa que os ícones de um app são ocultados juntos. |
 | Item de sistema (Central de Controle, Wi-Fi, bateria) à esquerda | Continua visível. |
 | Relógio com barra recolhida | Anote se abre a Central de Notificações (limitação conhecida pelo Hidden Bar). |
@@ -69,5 +73,7 @@ Para cada linha, recolha e expanda por clique e por ⌥⌘P. Marque em **cada ba
 | Recolher e revogar a Acessibilidade do Pinscher | Em até 1 s todos voltam e o menu avisa. |
 | Recolher e desmarcar a opção nos Ajustes | Todos voltam. |
 | "Revelar todos os ícones para organizar…" e ⌥⌘P | Todos voltam. |
+| Ativação sem resposta do macOS | Não reproduzível à mão; coberto por teste com fake (`a_missing_callback_fails_open_after_the_deadline`). Se ocorrer, em até 5 s todos voltam e o separador é usado. |
+| Falha ao liberar | Não reproduzível à mão; coberto por teste com fake. Se o menu avisar que o macOS não confirmou, encerre o Pinscher e confira que todos voltam. |
 
 Se algum ícone não voltar: encerre o Pinscher; se ainda faltar, `killall MenuBarAgent`. Anote o passo e os logs e compartilhe sem nomes de apps nem capturas.

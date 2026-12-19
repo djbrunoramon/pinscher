@@ -63,7 +63,7 @@ xattr -dr com.apple.quarantine /Applications/Pinscher.app
 
 The basic show/hide feature does not request Screen Recording or Accessibility permission. Advanced features that inspect or control other menu bar items may require Screen Recording to capture their appearance and Accessibility to interact with them. Permissions are requested only when enabling the second bar or explicitly starting organization. Without access, advanced features remain unavailable while the basic mode continues working. After granting access, enable the feature or refresh Layout again.
 
-On macOS 27, native hiding (Settings › Advanced, on by default) hides the apps left of the separator on every display, but only once Accessibility is granted; Pinscher never prompts at launch, and without access it uses the separator. Native hiding relies on a private macOS interface. See [the risk notes](docs/risco-api-privada.md).
+On macOS 27, native hiding (Settings › Advanced, off until you turn it on) hides the apps left of the separator on every display, once Accessibility is granted; Pinscher never prompts at launch, and without access it uses the separator. Native hiding relies on a private macOS interface. See [the risk notes](docs/risco-api-privada.md).
 
 Pinscher makes no network requests and has no telemetry. Any captures used by advanced features are kept in memory; Pinscher does not save captured images.
 

@@ -63,7 +63,7 @@ xattr -dr com.apple.quarantine /Applications/Pinscher.app
 
 O recurso básico de mostrar e ocultar não solicita permissões de Gravação de Tela nem de Acessibilidade. Recursos avançados que inspecionem ou controlem outros itens da barra de menus podem exigir Gravação de Tela para capturar sua aparência e Acessibilidade para interagir com eles. As permissões só são solicitadas ao ativar a segunda barra ou iniciar a organização explicitamente. Sem acesso, os recursos avançados ficam indisponíveis e o modo básico continua funcionando. Após autorizar, ative novamente o recurso ou atualize a aba Layout.
 
-No macOS 27, a ocultação nativa (Ajustes › Avançado, ligada por padrão) oculta os apps à esquerda do separador em todas as telas, mas só depois que a Acessibilidade for concedida; o Pinscher nunca pede permissão ao abrir e, sem acesso, usa o separador. A ocultação nativa usa uma interface privada do macOS. Veja [as notas de risco](docs/risco-api-privada.md).
+No macOS 27, a ocultação nativa (Ajustes › Avançado, desligada até você ligar) oculta os apps à esquerda do separador em todas as telas, depois que a Acessibilidade for concedida; o Pinscher nunca pede permissão ao abrir e, sem acesso, usa o separador. A ocultação nativa usa uma interface privada do macOS. Veja [as notas de risco](docs/risco-api-privada.md).
 
 O Pinscher não faz solicitações de rede e não tem telemetria. Capturas usadas por recursos avançados ficam na memória; o Pinscher não salva imagens capturadas.
 
