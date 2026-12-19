@@ -83,10 +83,9 @@ pub fn app_items() -> (Vec<AppItem>, Vec<String>) {
             children
                 .iter()
                 .filter_map(|child| frame(child))
-                .filter(|frame| frame.width > 0.0 && frame.height > 0.0)
                 .map(|frame| AppItem {
                     bundle: bundle.clone(),
-                    x: frame.x,
+                    frame,
                 }),
         );
     }

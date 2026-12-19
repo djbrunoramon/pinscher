@@ -104,18 +104,19 @@ impl AppDelegate {
         }
         // Positions are read now, while nothing is hidden.
         let (items, unread) = menu_extras::app_items();
-        let boundary = status.separator_x(mtm);
-        let hold = boundary
-            .ok_or(Refusal::InvalidBoundary)
-            .and_then(|x| policy::allow_list(&items, x, &engine::own_bundle(), &unread));
-        let hold = match hold {
-            Ok(hold) => hold,
+        let geometry = status.native_geometry(mtm);
+        let hold = policy::allow_list(&items, geometry.as_ref(), &engine::own_bundle(), &unread)
+            .and_then(|hold| Ok((hold, geometry.clone().ok_or(Refusal::InvalidBoundary)?)));
+        let (hold, geometry) = match hold {
+            Ok(decided) => decided,
             Err(refusal) => {
                 tracing::info!(?refusal, "native hiding refused");
                 // Right after login the items may not be readable yet; the launch-time collapse
                 // tries again a moment later, with everything shown meanwhile.
-                if matches!(refusal, Refusal::NoItems | Refusal::InvalidBoundary)
-                    && self.ivars().startup_collapse.get()
+                if matches!(
+                    refusal,
+                    Refusal::NoItems | Refusal::InvalidBoundary | Refusal::ItemOffBar
+                ) && self.ivars().startup_collapse.get()
                 {
                     self.ivars().bar.borrow_mut().recover_expanded();
                     if self.retry_startup_collapse() {
@@ -129,7 +130,7 @@ impl AppDelegate {
                 return Some(false);
             }
         };
-        if boundary.is_some_and(|x| policy::split_apps(&items, x) > 0) {
+        if policy::split_apps(&items, Some(&geometry)) > 0 {
             self.set_warning(Text::WarningNativeSplitApps);
         }
         tracing::debug!(
@@ -138,7 +139,7 @@ impl AppDelegate {
             allowed = hold.bundles.len(),
             "native hold"
         );
-        let outcome = self.with_native(|native| native.hold(hold));
+        let outcome = self.with_native(|native| native.hold(hold, geometry));
         Some(self.apply_native_outcome(outcome))
     }
 
@@ -150,6 +151,24 @@ impl AppDelegate {
             return false;
         }
         if !self.native_mode_active() {
+            self.recover_native_expanded();
+            return true;
+        }
+        // A list decided on another arrangement may hide what should now be visible; reading
+        // again needs everything shown, so expand instead.
+        let now = self
+            .ivars()
+            .status_bar
+            .get()
+            .and_then(|status| status.native_geometry(self.mtm()));
+        let matches = self
+            .ivars()
+            .native
+            .borrow()
+            .as_ref()
+            .is_some_and(|native| native.arrangement_matches(now.as_ref()));
+        if !matches {
+            tracing::info!("display arrangement changed while hiding natively");
             self.recover_native_expanded();
             return true;
         }

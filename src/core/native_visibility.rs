@@ -10,6 +10,7 @@
 //! Everything here fails open: an unknown position, an app that cannot be named, a missing
 //! permission or an engine error lead to releasing the restriction and showing every icon.
 
+use crate::core::layout::Rect;
 use std::ops::Range;
 
 /// The only macOS major version where the restriction has been checked.
@@ -84,8 +85,18 @@ pub fn mode(env: Environment) -> Mode {
 pub struct AppItem {
     /// Owner's bundle identifier, or `None` when the owner has none.
     pub bundle: Option<String>,
-    /// Left edge in global points, comparable with the separator's position.
-    pub x: f64,
+    /// Frame in Accessibility's global coordinates (origin top-left).
+    pub frame: Rect,
+}
+
+/// Where each display's menu bar and Pinscher's separator are, in Accessibility's global
+/// coordinates. A side can only be decided on the bar that shows the separator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Geometry {
+    /// The menu bar strip of every display.
+    pub bars: Vec<Rect>,
+    /// Pinscher's separator.
+    pub separator: Rect,
 }
 
 /// What the restriction allows: system items and app bundle identifiers.
@@ -99,10 +110,12 @@ pub struct Hold {
 /// Why no allow-list could be built. The caller shows every icon instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
-    /// The separator position is unknown or not finite.
+    /// The separator position is unknown, not finite or not on a known menu bar.
     InvalidBoundary,
     /// An item position is not finite.
     InvalidPosition,
+    /// An item is not on any known menu bar, so its side cannot be decided.
+    ItemOffBar,
     /// An item on the visible side has no usable bundle id, so it cannot be kept visible.
     UnnamedVisibleItem,
     /// Pinscher's own bundle id is unusable; its icon could disappear.
@@ -125,22 +138,68 @@ fn usable(bundle: Option<&str>) -> Option<&str> {
     })
 }
 
-/// Builds the allow-list: every app with at least one item right of `boundary_x` stays visible
-/// (the most visible side wins), and so do macOS's own items, Pinscher itself and every app in
-/// `unread` (apps that did not answer Accessibility, whose side is unknown).
+fn is_finite(rect: &Rect) -> bool {
+    [rect.x, rect.y, rect.width, rect.height]
+        .iter()
+        .all(|n| n.is_finite())
+}
+
+fn bar_of(bars: &[Rect], rect: &Rect) -> Option<usize> {
+    let (x, y) = rect.center();
+    bars.iter().position(|bar| bar.contains(x, y))
+}
+
+/// The index of the bar that shows the separator, once every bar and the separator are valid.
+fn separator_bar(geometry: Option<&Geometry>) -> Result<usize, Refusal> {
+    let geometry = geometry.ok_or(Refusal::InvalidBoundary)?;
+    let valid = |rect: &Rect| is_finite(rect) && rect.width > 0.0 && rect.height > 0.0;
+    if geometry.bars.is_empty() || !geometry.bars.iter().all(valid) || !valid(&geometry.separator) {
+        return Err(Refusal::InvalidBoundary);
+    }
+    bar_of(&geometry.bars, &geometry.separator).ok_or(Refusal::InvalidBoundary)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Hidden,
+    Visible,
+}
+
+/// Which side an item is on. `None` for an empty frame, which shows nothing. An item on a bar
+/// without the separator has no proven side, so it stays visible.
+fn side(frame: &Rect, geometry: &Geometry, separator_bar: usize) -> Result<Option<Side>, Refusal> {
+    if !is_finite(frame) {
+        return Err(Refusal::InvalidPosition);
+    }
+    if frame.width <= 0.0 || frame.height <= 0.0 {
+        return Ok(None);
+    }
+    let bar = bar_of(&geometry.bars, frame).ok_or(Refusal::ItemOffBar)?;
+    Ok(Some(
+        if bar == separator_bar && frame.x <= geometry.separator.x {
+            Side::Hidden
+        } else {
+            Side::Visible
+        },
+    ))
+}
+
+/// Builds the allow-list: every app with at least one item that must stay visible on any bar
+/// stays visible (the most visible side wins), and so do macOS's own items, Pinscher itself and
+/// every app in `unread` (apps that did not answer Accessibility, whose side is unknown). Only
+/// items on the bar that shows the separator can be hidden.
 ///
 /// # Errors
-/// Returns a [`Refusal`] when a position is unknown, nothing was read or a visible item cannot be
-/// named.
+/// Returns a [`Refusal`] when the geometry is unknown, nothing was read or a visible item cannot
+/// be named.
 pub fn allow_list(
     items: &[AppItem],
-    boundary_x: f64,
+    geometry: Option<&Geometry>,
     own_bundle: &str,
     unread: &[String],
 ) -> Result<Hold, Refusal> {
-    if !boundary_x.is_finite() {
-        return Err(Refusal::InvalidBoundary);
-    }
+    let separator = separator_bar(geometry)?;
+    let geometry = geometry.ok_or(Refusal::InvalidBoundary)?;
     let own = usable(Some(own_bundle)).ok_or(Refusal::InvalidOwnBundle)?;
     if items.is_empty() {
         return Err(Refusal::NoItems);
@@ -153,11 +212,9 @@ pub fn allow_list(
             .map(str::to_owned),
     );
     for item in items {
-        if !item.x.is_finite() {
-            return Err(Refusal::InvalidPosition);
-        }
+        let side = side(&item.frame, geometry, separator)?;
         let bundle = usable(item.bundle.as_deref());
-        if item.x > boundary_x {
+        if side == Some(Side::Visible) {
             bundles.push(bundle.ok_or(Refusal::UnnamedVisibleItem)?.to_owned());
         } else if let Some(bundle) = bundle.filter(|bundle| is_system(bundle)) {
             bundles.push(bundle.to_owned());
@@ -171,28 +228,49 @@ pub fn allow_list(
     })
 }
 
-/// Number of apps with icons on both sides of `boundary_x`. macOS hides an app's icons
-/// together, so these stay visible as a whole; the UI says so.
+/// Number of apps with icons on both sides. macOS hides an app's icons together, so these stay
+/// visible as a whole; the UI says so.
 #[must_use]
-pub fn split_apps(items: &[AppItem], boundary_x: f64) -> usize {
-    let mut left = Vec::new();
-    let mut right = Vec::new();
-    for item in items.iter().filter(|item| item.x.is_finite()) {
-        let Some(bundle) = usable(item.bundle.as_deref()) else {
+pub fn split_apps(items: &[AppItem], geometry: Option<&Geometry>) -> usize {
+    let Ok(separator) = separator_bar(geometry) else {
+        return 0;
+    };
+    let Some(geometry) = geometry else {
+        return 0;
+    };
+    let mut hidden = Vec::new();
+    let mut visible = Vec::new();
+    for item in items {
+        let Some(bundle) = usable(item.bundle.as_deref()).filter(|bundle| !is_system(bundle))
+        else {
             continue;
         };
-        if is_system(bundle) {
-            continue;
-        }
-        if item.x > boundary_x {
-            right.push(bundle);
-        } else {
-            left.push(bundle);
+        match side(&item.frame, geometry, separator) {
+            Ok(Some(Side::Hidden)) => hidden.push(bundle),
+            Ok(Some(Side::Visible)) => visible.push(bundle),
+            _ => {}
         }
     }
-    left.sort_unstable();
-    left.dedup();
-    left.iter().filter(|bundle| right.contains(bundle)).count()
+    hidden.sort_unstable();
+    hidden.dedup();
+    hidden
+        .iter()
+        .filter(|bundle| visible.contains(bundle))
+        .count()
+}
+
+/// Whether a held list still fits the displays: the same menu bars, with the separator on the
+/// same bar. Anything else (a display added, moved or removed, or the separator on another bar
+/// after a Space change) needs a fresh read while nothing is hidden.
+#[must_use]
+pub fn arrangement_matches(held: &Geometry, now: Option<&Geometry>) -> bool {
+    let Some(now) = now else {
+        return false;
+    };
+    match (separator_bar(Some(held)), separator_bar(Some(now))) {
+        (Ok(before), Ok(after)) => before == after && held.bars == now.bars,
+        _ => false,
+    }
 }
 
 /// Whether native hiding can keep Pinscher's own icon: the bundle at `bundle_path` must sit in
@@ -258,18 +336,20 @@ pub trait VisibilityEngine {
     fn release(&mut self, generation: u64) -> Result<(), EngineError>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum State {
     Released,
     /// Waiting for `generation`; `previous` is still held until the new one lands.
     Pending {
         generation: u64,
         hold: Hold,
+        geometry: Geometry,
         previous: Option<u64>,
     },
     Held {
         generation: u64,
         hold: Hold,
+        geometry: Geometry,
     },
 }
 
@@ -315,28 +395,50 @@ impl<E: VisibilityEngine> Controller<E> {
         self.state != State::Released
     }
 
-    /// Asks for `hold`. An identical hold already held or in flight is left alone.
-    pub fn hold(&mut self, hold: Hold) -> Outcome {
+    /// Asks for `hold`, decided on `geometry`. An identical hold on the same geometry, already
+    /// held or in flight, is left alone.
+    pub fn hold(&mut self, hold: Hold, geometry: Geometry) -> Outcome {
         match &self.state {
-            State::Held { hold: current, .. } if *current == hold => return Outcome::Unchanged,
-            State::Pending { hold: current, .. } if *current == hold => return Outcome::Pending,
+            State::Held {
+                hold: current,
+                geometry: decided,
+                ..
+            } if *current == hold && *decided == geometry => return Outcome::Unchanged,
+            State::Pending {
+                hold: current,
+                geometry: decided,
+                ..
+            } if *current == hold && *decided == geometry => return Outcome::Pending,
             _ => {}
         }
-        self.activate(hold)
+        self.activate(hold, geometry)
+    }
+
+    /// Whether the held list was decided on the arrangement `now`; see [`arrangement_matches`].
+    /// False when nothing is held.
+    #[must_use]
+    pub fn arrangement_matches(&self, now: Option<&Geometry>) -> bool {
+        match &self.state {
+            State::Held { geometry, .. } | State::Pending { geometry, .. } => {
+                arrangement_matches(geometry, now)
+            }
+            State::Released => false,
+        }
     }
 
     /// Activates the current hold again (displays or Spaces changed), swapping restrictions.
+    /// The caller must first check [`Controller::arrangement_matches`].
     pub fn reapply(&mut self) -> Outcome {
         match &self.state {
-            State::Held { hold, .. } | State::Pending { hold, .. } => {
-                let hold = hold.clone();
-                self.activate(hold)
+            State::Held { hold, geometry, .. } | State::Pending { hold, geometry, .. } => {
+                let (hold, geometry) = (hold.clone(), geometry.clone());
+                self.activate(hold, geometry)
             }
             State::Released => Outcome::Unchanged,
         }
     }
 
-    fn activate(&mut self, hold: Hold) -> Outcome {
+    fn activate(&mut self, hold: Hold, geometry: Geometry) -> Outcome {
         if !self.engine.is_available() {
             return self.fail_open(EngineError::Unavailable);
         }
@@ -365,6 +467,7 @@ impl<E: VisibilityEngine> Controller<E> {
         self.state = State::Pending {
             generation,
             hold,
+            geometry,
             previous,
         };
         Outcome::Pending
@@ -375,6 +478,7 @@ impl<E: VisibilityEngine> Controller<E> {
         let State::Pending {
             generation: pending,
             hold,
+            geometry,
             previous,
         } = &self.state
         else {
@@ -391,6 +495,7 @@ impl<E: VisibilityEngine> Controller<E> {
                 self.state = State::Held {
                     generation,
                     hold: hold.clone(),
+                    geometry: geometry.clone(),
                 };
                 Outcome::Held
             }
@@ -461,10 +566,45 @@ mod tests {
         }
     }
 
+    fn bar(x: f64, y: f64, width: f64) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height: 24.0,
+        }
+    }
+
+    fn frame(x: f64, y: f64) -> Rect {
+        Rect {
+            x,
+            y,
+            width: 20.0,
+            height: 20.0,
+        }
+    }
+
+    /// One built-in display, 3000 points wide, with the separator at `separator_x`.
+    fn geo(separator_x: f64) -> Geometry {
+        Geometry {
+            bars: vec![bar(0.0, 0.0, 3000.0)],
+            separator: Rect {
+                x: separator_x,
+                y: 0.0,
+                width: 10.0,
+                height: 24.0,
+            },
+        }
+    }
+
     fn item(bundle: &str, x: f64) -> AppItem {
+        item_at(bundle, x, 2.0)
+    }
+
+    fn item_at(bundle: &str, x: f64, y: f64) -> AppItem {
         AppItem {
             bundle: Some(bundle.to_owned()),
-            x,
+            frame: frame(x, y),
         }
     }
 
@@ -537,27 +677,36 @@ mod tests {
             item("com.example.left", 100.0),
             item("com.example.right", 900.0),
         ];
-        let hold = allow_list(&items, 500.0, OWN, &[]).unwrap();
+        let hold = allow_list(&items, Some(&geo(500.0)), OWN, &[]).unwrap();
         assert_eq!(hold.bundles, ["com.example.right", OWN]);
         assert_eq!(hold.system_items, (0..64).collect::<Vec<_>>());
     }
 
     #[test]
     fn pinscher_is_always_allowed() {
-        let hold = allow_list(&[item("com.example.left", 1.0)], 500.0, OWN, &[]).unwrap();
+        let hold = allow_list(
+            &[item("com.example.left", 1.0)],
+            Some(&geo(500.0)),
+            OWN,
+            &[],
+        )
+        .unwrap();
         assert_eq!(hold.bundles, [OWN]);
     }
 
     #[test]
     fn refuses_when_nothing_was_read() {
-        assert_eq!(allow_list(&[], 500.0, OWN, &[]), Err(Refusal::NoItems));
+        assert_eq!(
+            allow_list(&[], Some(&geo(500.0)), OWN, &[]),
+            Err(Refusal::NoItems)
+        );
     }
 
     #[test]
     fn apps_that_did_not_answer_stay_visible() {
         let items = [item("com.example.left", 1.0)];
         let unread = ["com.example.silent".to_owned(), String::new()];
-        let hold = allow_list(&items, 500.0, OWN, &unread).unwrap();
+        let hold = allow_list(&items, Some(&geo(500.0)), OWN, &unread).unwrap();
         assert_eq!(hold.bundles, ["com.example.silent", OWN]);
     }
 
@@ -567,7 +716,7 @@ mod tests {
             item("com.apple.controlcenter", 100.0),
             item("com.apple.systemuiserver", 900.0),
         ];
-        let hold = allow_list(&items, 500.0, OWN, &[]).unwrap();
+        let hold = allow_list(&items, Some(&geo(500.0)), OWN, &[]).unwrap();
         assert!(hold.bundles.contains(&"com.apple.controlcenter".to_owned()));
         assert!(
             hold.bundles
@@ -586,9 +735,9 @@ mod tests {
             item("com.example.multi", 100.0),
             item("com.example.multi", 900.0),
         ];
-        let hold = allow_list(&items, 500.0, OWN, &[]).unwrap();
+        let hold = allow_list(&items, Some(&geo(500.0)), OWN, &[]).unwrap();
         assert_eq!(hold.bundles, ["com.example.multi", OWN]);
-        assert_eq!(split_apps(&items, 500.0), 1);
+        assert_eq!(split_apps(&items, Some(&geo(500.0))), 1);
     }
 
     #[test]
@@ -601,14 +750,14 @@ mod tests {
             item("com.apple.controlcenter", 100.0),
             item("com.apple.controlcenter", 900.0),
         ];
-        assert_eq!(split_apps(&items, 500.0), 1);
+        assert_eq!(split_apps(&items, Some(&geo(500.0))), 1);
     }
 
     #[test]
     fn duplicates_collapse_so_equal_choices_compare_equal() {
         let one = allow_list(
             &[item("com.example.b", 900.0), item("com.example.a", 950.0)],
-            500.0,
+            Some(&geo(500.0)),
             OWN,
             &[],
         );
@@ -618,7 +767,7 @@ mod tests {
                 item("com.example.b", 910.0),
                 item("com.example.a", 990.0),
             ],
-            500.0,
+            Some(&geo(500.0)),
             OWN,
             &[],
         );
@@ -629,25 +778,25 @@ mod tests {
     fn refuses_when_a_visible_item_cannot_be_named() {
         let items = [AppItem {
             bundle: None,
-            x: 900.0,
+            frame: frame(900.0, 2.0),
         }];
         assert_eq!(
-            allow_list(&items, 500.0, OWN, &[]),
+            allow_list(&items, Some(&geo(500.0)), OWN, &[]),
             Err(Refusal::UnnamedVisibleItem)
         );
         let empty = [item("", 900.0)];
         assert_eq!(
-            allow_list(&empty, 500.0, OWN, &[]),
+            allow_list(&empty, Some(&geo(500.0)), OWN, &[]),
             Err(Refusal::UnnamedVisibleItem)
         );
         let control = [item("com.example\u{0}evil", 900.0)];
         assert_eq!(
-            allow_list(&control, 500.0, OWN, &[]),
+            allow_list(&control, Some(&geo(500.0)), OWN, &[]),
             Err(Refusal::UnnamedVisibleItem)
         );
         let long = [item(&"a".repeat(300), 900.0)];
         assert_eq!(
-            allow_list(&long, 500.0, OWN, &[]),
+            allow_list(&long, Some(&geo(500.0)), OWN, &[]),
             Err(Refusal::UnnamedVisibleItem)
         );
     }
@@ -656,39 +805,206 @@ mod tests {
     fn unnamed_items_on_the_hidden_side_are_simply_hidden() {
         let items = [AppItem {
             bundle: None,
-            x: 100.0,
+            frame: frame(100.0, 2.0),
         }];
-        assert_eq!(allow_list(&items, 500.0, OWN, &[]).unwrap().bundles, [OWN]);
+        assert_eq!(
+            allow_list(&items, Some(&geo(500.0)), OWN, &[])
+                .unwrap()
+                .bundles,
+            [OWN]
+        );
     }
 
     #[test]
     fn refuses_unknown_geometry() {
+        let items = [item("com.example.a", 1.0)];
         assert_eq!(
-            allow_list(&[], f64::NAN, OWN, &[]),
+            allow_list(&items, None, OWN, &[]),
+            Err(Refusal::InvalidBoundary)
+        );
+        let mut nan = geo(500.0);
+        nan.separator.x = f64::NAN;
+        assert_eq!(
+            allow_list(&items, Some(&nan), OWN, &[]),
+            Err(Refusal::InvalidBoundary)
+        );
+        let mut no_bars = geo(500.0);
+        no_bars.bars.clear();
+        assert_eq!(
+            allow_list(&items, Some(&no_bars), OWN, &[]),
+            Err(Refusal::InvalidBoundary)
+        );
+        let mut infinite_bar = geo(500.0);
+        infinite_bar.bars.push(bar(f64::INFINITY, 0.0, 10.0));
+        assert_eq!(
+            allow_list(&items, Some(&infinite_bar), OWN, &[]),
             Err(Refusal::InvalidBoundary)
         );
         assert_eq!(
-            allow_list(&[], f64::INFINITY, OWN, &[]),
-            Err(Refusal::InvalidBoundary)
-        );
-        assert_eq!(
-            allow_list(&[item("com.example.a", f64::NAN)], 500.0, OWN, &[]),
+            allow_list(
+                &[item("com.example.a", f64::NAN)],
+                Some(&geo(500.0)),
+                OWN,
+                &[]
+            ),
             Err(Refusal::InvalidPosition)
         );
         assert_eq!(
-            allow_list(&[item("com.example.a", 1.0)], 500.0, "", &[]),
+            allow_list(&items, Some(&geo(500.0)), "", &[]),
             Err(Refusal::InvalidOwnBundle)
         );
     }
 
     #[test]
-    fn negative_coordinates_from_a_display_on_the_left_work() {
+    fn a_separator_off_every_bar_is_refused() {
+        let mut lost = geo(500.0);
+        lost.separator.y = 400.0;
+        assert_eq!(
+            allow_list(&[item("com.example.a", 1.0)], Some(&lost), OWN, &[]),
+            Err(Refusal::InvalidBoundary)
+        );
+    }
+
+    #[test]
+    fn an_item_off_every_bar_keeps_everything_shown() {
+        let items = [
+            item("com.example.a", 900.0),
+            item_at("com.example.b", 100.0, 400.0),
+        ];
+        assert_eq!(
+            allow_list(&items, Some(&geo(500.0)), OWN, &[]),
+            Err(Refusal::ItemOffBar)
+        );
+    }
+
+    /// Built-in display at the origin, 1512 points wide, with the separator at 800.
+    fn with_external(external: Rect) -> Geometry {
+        Geometry {
+            bars: vec![bar(0.0, 0.0, 1512.0), external],
+            separator: Rect {
+                x: 800.0,
+                y: 0.0,
+                width: 10.0,
+                height: 24.0,
+            },
+        }
+    }
+
+    #[test]
+    fn items_on_an_external_display_on_the_left_stay_visible() {
+        let geometry = with_external(bar(-1920.0, 0.0, 1920.0));
+        let items = [
+            // Numerically left of the separator, but on another bar.
+            item_at("com.example.external", -300.0, 2.0),
+            item("com.example.hidden", 100.0),
+            item("com.example.shown", 900.0),
+        ];
+        let hold = allow_list(&items, Some(&geometry), OWN, &[]).unwrap();
+        assert_eq!(
+            hold.bundles,
+            ["com.example.external", "com.example.shown", OWN]
+        );
+    }
+
+    #[test]
+    fn items_on_an_external_display_on_the_right_stay_visible() {
+        let geometry = with_external(bar(1512.0, 0.0, 2560.0));
+        let items = [
+            item_at("com.example.external", 2000.0, 2.0),
+            item("com.example.hidden", 100.0),
+        ];
+        let hold = allow_list(&items, Some(&geometry), OWN, &[]).unwrap();
+        assert_eq!(hold.bundles, ["com.example.external", OWN]);
+    }
+
+    #[test]
+    fn with_the_separator_on_the_right_display_the_left_one_stays_visible() {
+        let mut geometry = with_external(bar(1512.0, 0.0, 2560.0));
+        geometry.separator.x = 2200.0;
+        let items = [
+            item("com.example.builtin", 1200.0),
+            item_at("com.example.hidden", 2000.0, 2.0),
+            item_at("com.example.shown", 2300.0, 2.0),
+        ];
+        let hold = allow_list(&items, Some(&geometry), OWN, &[]).unwrap();
+        assert_eq!(
+            hold.bundles,
+            ["com.example.builtin", "com.example.shown", OWN]
+        );
+    }
+
+    #[test]
+    fn items_on_an_external_display_above_stay_visible() {
+        let geometry = with_external(bar(0.0, -1080.0, 1920.0));
+        // Same x as a hidden item on the built-in bar, different y.
+        let items = [
+            item_at("com.example.above", 100.0, -1078.0),
+            item("com.example.hidden", 100.0),
+        ];
+        let hold = allow_list(&items, Some(&geometry), OWN, &[]).unwrap();
+        assert_eq!(hold.bundles, ["com.example.above", OWN]);
+    }
+
+    #[test]
+    fn an_app_hidden_on_one_bar_but_shown_on_another_stays_visible() {
+        let geometry = with_external(bar(-1920.0, 0.0, 1920.0));
+        let items = [
+            item("com.example.both", 100.0),
+            item_at("com.example.both", -300.0, 2.0),
+        ];
+        let hold = allow_list(&items, Some(&geometry), OWN, &[]).unwrap();
+        assert_eq!(hold.bundles, ["com.example.both", OWN]);
+        assert_eq!(split_apps(&items, Some(&geometry)), 1);
+    }
+
+    #[test]
+    fn negative_coordinates_with_the_separator_on_the_left_display_work() {
+        let geometry = Geometry {
+            bars: vec![bar(-2560.0, 0.0, 2560.0), bar(0.0, 0.0, 1512.0)],
+            separator: Rect {
+                x: -1000.0,
+                y: 0.0,
+                width: 10.0,
+                height: 24.0,
+            },
+        };
         let items = [
             item("com.example.left", -2400.0),
             item("com.example.right", -300.0),
         ];
-        let hold = allow_list(&items, -1000.0, OWN, &[]).unwrap();
+        let hold = allow_list(&items, Some(&geometry), OWN, &[]).unwrap();
         assert_eq!(hold.bundles, ["com.example.right", OWN]);
+    }
+
+    #[test]
+    fn the_arrangement_must_match_to_reuse_a_list() {
+        let held = with_external(bar(-1920.0, 0.0, 1920.0));
+        assert!(arrangement_matches(&held, Some(&held)));
+        // The separator moved within its bar: still the same arrangement.
+        let mut shifted = held.clone();
+        shifted.separator.x = 700.0;
+        assert!(arrangement_matches(&held, Some(&shifted)));
+        // Space change: the separator now shows on the other display.
+        let mut space = held.clone();
+        space.separator.x = -500.0;
+        assert!(!arrangement_matches(&held, Some(&space)));
+        // A display moved from the left to above.
+        let moved = with_external(bar(0.0, -1080.0, 1920.0));
+        assert!(!arrangement_matches(&held, Some(&moved)));
+        // A display was unplugged.
+        assert!(!arrangement_matches(&held, Some(&geo(800.0))));
+        assert!(!arrangement_matches(&held, None));
+    }
+
+    #[test]
+    fn the_controller_reports_whether_the_held_arrangement_still_matches() {
+        let mut controller = Controller::new(FakeEngine::default());
+        assert!(!controller.arrangement_matches(Some(&geo(500.0))));
+        controller.hold(hold_of(&[OWN]), geo(500.0));
+        assert!(controller.arrangement_matches(Some(&geo(500.0))));
+        let other = with_external(bar(-1920.0, 0.0, 1920.0));
+        assert!(!controller.arrangement_matches(Some(&other)));
+        assert!(!controller.arrangement_matches(None));
     }
 
     #[test]
@@ -782,10 +1098,16 @@ mod tests {
     #[test]
     fn hold_then_result_then_release() {
         let mut controller = Controller::new(FakeEngine::default());
-        assert_eq!(controller.hold(hold_of(&[OWN])), Outcome::Pending);
+        assert_eq!(
+            controller.hold(hold_of(&[OWN]), geo(500.0)),
+            Outcome::Pending
+        );
         assert!(controller.is_holding());
         assert_eq!(controller.on_result(1, Ok(())), Outcome::Held);
-        assert_eq!(controller.hold(hold_of(&[OWN])), Outcome::Unchanged);
+        assert_eq!(
+            controller.hold(hold_of(&[OWN]), geo(500.0)),
+            Outcome::Unchanged
+        );
         assert_eq!(controller.release(), Outcome::Released);
         assert!(!controller.is_holding());
         assert_eq!(controller.engine().active.len(), 0);
@@ -799,7 +1121,7 @@ mod tests {
             ..FakeEngine::default()
         });
         assert_eq!(
-            controller.hold(hold_of(&[OWN])),
+            controller.hold(hold_of(&[OWN]), geo(500.0)),
             Outcome::FailedOpen(EngineError::Unavailable)
         );
         assert!(!controller.is_holding());
@@ -813,7 +1135,7 @@ mod tests {
             ..FakeEngine::default()
         });
         assert_eq!(
-            controller.hold(hold_of(&[OWN])),
+            controller.hold(hold_of(&[OWN]), geo(500.0)),
             Outcome::FailedOpen(EngineError::Rejected)
         );
         assert!(!controller.is_holding());
@@ -822,7 +1144,7 @@ mod tests {
     #[test]
     fn asynchronous_error_fails_open() {
         let mut controller = Controller::new(FakeEngine::default());
-        controller.hold(hold_of(&[OWN]));
+        controller.hold(hold_of(&[OWN]), geo(500.0));
         assert_eq!(
             controller.on_result(1, Err(EngineError::Failed)),
             Outcome::FailedOpen(EngineError::Failed)
@@ -837,7 +1159,7 @@ mod tests {
             fail_release: true,
             ..FakeEngine::default()
         });
-        controller.hold(hold_of(&[OWN]));
+        controller.hold(hold_of(&[OWN]), geo(500.0));
         controller.on_result(1, Ok(()));
         assert_eq!(
             controller.release(),
@@ -849,7 +1171,7 @@ mod tests {
     #[test]
     fn a_late_success_after_expanding_is_released_at_once() {
         let mut controller = Controller::new(FakeEngine::default());
-        controller.hold(hold_of(&[OWN]));
+        controller.hold(hold_of(&[OWN]), geo(500.0));
         assert_eq!(controller.release(), Outcome::Released);
         assert_eq!(controller.on_result(1, Ok(())), Outcome::Unchanged);
         assert!(!controller.is_holding());
@@ -859,9 +1181,9 @@ mod tests {
     #[test]
     fn a_newer_wish_supersedes_a_pending_one() {
         let mut controller = Controller::new(FakeEngine::default());
-        controller.hold(hold_of(&[OWN]));
+        controller.hold(hold_of(&[OWN]), geo(500.0));
         assert_eq!(
-            controller.hold(hold_of(&["com.example.a", OWN])),
+            controller.hold(hold_of(&["com.example.a", OWN]), geo(500.0)),
             Outcome::Pending
         );
         assert_eq!(controller.engine().released, [1]);
@@ -874,7 +1196,7 @@ mod tests {
     fn reapply_swaps_restrictions_after_the_new_one_lands() {
         let mut controller = Controller::new(FakeEngine::default());
         assert_eq!(controller.reapply(), Outcome::Unchanged);
-        controller.hold(hold_of(&[OWN]));
+        controller.hold(hold_of(&[OWN]), geo(500.0));
         controller.on_result(1, Ok(()));
         assert_eq!(controller.reapply(), Outcome::Pending);
         // The old restriction stays until the new one is active: no flash of hidden icons.
@@ -887,7 +1209,7 @@ mod tests {
     #[test]
     fn a_failed_reapply_releases_the_old_restriction_too() {
         let mut controller = Controller::new(FakeEngine::default());
-        controller.hold(hold_of(&[OWN]));
+        controller.hold(hold_of(&[OWN]), geo(500.0));
         controller.on_result(1, Ok(()));
         controller.reapply();
         assert_eq!(
@@ -900,7 +1222,7 @@ mod tests {
     #[test]
     fn a_stale_error_changes_nothing() {
         let mut controller = Controller::new(FakeEngine::default());
-        controller.hold(hold_of(&[OWN]));
+        controller.hold(hold_of(&[OWN]), geo(500.0));
         controller.on_result(1, Ok(()));
         assert_eq!(
             controller.on_result(7, Err(EngineError::Failed)),
