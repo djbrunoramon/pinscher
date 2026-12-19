@@ -29,3 +29,45 @@ Um resultado seguro quando o layout deixa de ser verificável é o retorno dos s
 - Em `recovering expanded menu bar`, anote o motivo. `LayoutUnknown` indica que faltou uma posição confiável ou as telas divergem. `SeparatorRightOfIcon` indica ordem inválida. `NoSafeLength` indica reserva desconhecida em alguma barra, medida inválida ou espaço insuficiente para alargar com segurança. Na recuperação, a largura pedida ao AppKit volta a comprimento variável (`-1`).
 - Correlacione com `toggle` ou `auto-hide timer fired`, quando houver. Anote o passo da matriz e o que cada barra mostrou. O log informa o comprimento pedido, enquanto a largura efetivamente aplicada e o deslocamento são observações da interface. Se precisar do log unificado, use `/usr/bin/log stream --level debug --predicate 'subsystem == "io.github.djbrunoramon.pinscher"'`.
 - Compartilhe apenas as linhas e observações necessárias, sem nomes de apps, caminhos pessoais ou capturas com conteúdo da interface.
+
+## Ocultação nativa no macOS 27 com monitor externo
+
+Esta seção é o roteiro do dono para a [ocultação nativa](risco-api-privada.md). Ela não foi testada com monitor externo: o Mac de desenvolvimento só tem a tela interna. Na tela interna, a lista de permitidos foi verificada com um app de teste, inclusive a liberação após `SIGKILL`. O app completo com Acessibilidade ainda precisa de teste do dono.
+
+### Preparação
+
+1. Gere o app com `./scripts/bundle.sh` e copie `dist/Pinscher.app` para `/Applications` (ou `~/Applications`). Fora de uma pasta Applications, o modo nativo fica desligado de propósito.
+2. Encerre qualquer outra cópia do Pinscher. Abra o novo app.
+3. Em Ajustes › Avançado, confira que "Ocultar apps de forma nativa no macOS 27" está marcado. Se a nota pedir Acessibilidade, use "Abrir Ajustes do Sistema" e conceda a permissão ao Pinscher. Volte aos Ajustes: a nota deve dizer "A ocultação nativa está ativa."
+4. No modo expandido, com ⌘ arrastado, deixe à direita do separador ao menos um app de terceiro que deve ficar visível, à esquerda ao menos dois que devem sumir e, se possível, um app com dois ícones dos dois lados.
+5. Para logs: `/usr/bin/log stream --level debug --predicate 'subsystem == "io.github.djbrunoramon.pinscher"'`. Procure `hiding mode`, `native hold` (contagens), `native hiding refused` e `native hiding failed`. Para ver o lado do sistema: `/usr/bin/log stream --info --predicate 'process == "MenuBarAgent" AND category == "visibilityRestriction"'`.
+
+### Matriz
+
+Para cada linha, recolha e expanda por clique e por ⌥⌘P. Marque em **cada barra**: os apps à esquerda somem, os da direita ficam, o Pinscher fica, o relógio fica, a ordem volta ao expandir.
+
+| Configuração | O que observar |
+|---|---|
+| Só a tela interna | Controle. App com menus curtos e longos. No notch, nada à direita do separador pode sumir. |
+| Interna + externa, Spaces separados **ligado** | Recolha a partir de cada barra. Troque o Space de uma tela com a barra recolhida: as duas barras devem continuar com os mesmos apps ocultos. |
+| Interna + externa, Spaces separados **desligado** | A barra aparece numa tela só; os apps ocultos devem sumir nela e não reaparecer ao mover janelas. |
+| Telas de larguras diferentes (ex.: 1.512 e 2.560 pt) | Nenhum app à esquerda pode aparecer na tela larga; nenhum app à direita pode sumir na estreita. Este é o caso que o separador não resolve. |
+| Externo principal, depois interno principal | Repita recolher e expandir em cada caso. |
+| Conectar e desconectar com a barra recolhida | Depois da mudança, antes de clicar, os mesmos apps devem continuar ocultos nas barras presentes. Expandir deve mostrar tudo. |
+| App com ícones dos dois lados | O app inteiro fica visível e o menu do Pinscher avisa que os ícones de um app são ocultados juntos. |
+| Item de sistema (Central de Controle, Wi-Fi, bateria) à esquerda | Continua visível. |
+| Relógio com barra recolhida | Anote se abre a Central de Notificações (limitação conhecida pelo Hidden Bar). |
+| Câmera ou microfone em uso com barra recolhida | Anote se a cápsula com o nome do app some e se o ponto colorido no canto continua. |
+
+### Recuperação (obrigatório)
+
+| Teste | Esperado |
+|---|---|
+| Recolher e encerrar pelo menu | Todos os ícones voltam. |
+| Recolher e `kill -TERM <pid>` | Todos voltam; no log, `termination signal`. |
+| Recolher e `kill -KILL <pid>` | Todos voltam (o macOS libera). Ao reabrir: não recolhe sozinho, a nota diz que a ocultação nativa está desligada até reiniciar, e o separador é usado. Ao reabrir de novo, o modo nativo volta. |
+| Recolher e revogar a Acessibilidade do Pinscher | Em até 1 s todos voltam e o menu avisa. |
+| Recolher e desmarcar a opção nos Ajustes | Todos voltam. |
+| "Revelar todos os ícones para organizar…" e ⌥⌘P | Todos voltam. |
+
+Se algum ícone não voltar: encerre o Pinscher; se ainda faltar, `killall MenuBarAgent`. Anote o passo e os logs e compartilhe sem nomes de apps nem capturas.
