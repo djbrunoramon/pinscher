@@ -8,7 +8,7 @@ use super::AppDelegate;
 use crate::core::bar::Visibility;
 use crate::core::l10n::Text;
 use crate::core::native_visibility::{
-    self as policy, Controller, Environment, Fallback, Mode, Outcome, Refusal, Startup,
+    self as policy, Change, Controller, Environment, Fallback, Mode, Outcome, Refusal, Startup,
 };
 use crate::core::permissions::Permission;
 use crate::platform::native_visibility::{self as engine, NativeEngine};
@@ -151,9 +151,9 @@ impl AppDelegate {
         Some(self.apply_native_outcome(outcome))
     }
 
-    /// Re-activates the held list after a display or Space change. Returns whether native mode
-    /// handled the change.
-    pub(super) fn reapply_native(&self) -> bool {
+    /// Re-activates the held list after a display change, or shows everything after a Space
+    /// change. Returns whether native mode handled the change.
+    pub(super) fn reapply_native(&self, change: Change) -> bool {
         let holding = self.native_holding();
         if !holding {
             return false;
@@ -162,8 +162,8 @@ impl AppDelegate {
             self.recover_native_expanded();
             return true;
         }
-        // A list decided on another arrangement may hide what should now be visible; reading
-        // again needs everything shown, so expand instead.
+        // A list decided on another arrangement or Space may hide what should now be visible;
+        // reading again needs everything shown, so expand instead.
         let now = self
             .ivars()
             .status_bar
@@ -174,9 +174,9 @@ impl AppDelegate {
             .native
             .borrow()
             .as_ref()
-            .is_some_and(|native| native.arrangement_matches(now.as_ref()));
+            .is_some_and(|native| native.can_reapply(change, now.as_ref()));
         if !matches {
-            tracing::info!("display arrangement changed while hiding natively");
+            tracing::info!(?change, "arrangement changed while hiding natively");
             self.recover_native_expanded();
             return true;
         }

@@ -317,6 +317,24 @@ pub fn arrangement_matches(held: &Geometry, now: Option<&Geometry>) -> bool {
     }
 }
 
+/// What changed while a list may be held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Displays were added, removed, moved or resized.
+    Displays,
+    /// The active Space changed.
+    Space,
+}
+
+/// Whether a held list may be activated again after `change`. Another Space can show other apps,
+/// or the same apps at other positions, behind identical bar and separator rectangles, so a Space
+/// change never reuses the list: everything is shown and the next collapse reads again. A display
+/// change reuses it only on the same arrangement (see [`arrangement_matches`]).
+#[must_use]
+pub fn can_reapply(change: Change, held: &Geometry, now: Option<&Geometry>) -> bool {
+    change == Change::Displays && arrangement_matches(held, now)
+}
+
 /// Whether native hiding can keep Pinscher's own icon: the bundle at `bundle_path` must sit in
 /// `/Applications` and be the copy macOS resolves for its bundle id (`resolved_path`).
 ///
@@ -481,20 +499,20 @@ impl<E: VisibilityEngine> Controller<E> {
         self.activate(hold, geometry, now)
     }
 
-    /// Whether the held list was decided on the arrangement `now`; see [`arrangement_matches`].
-    /// False when nothing is held.
+    /// Whether the held list may be activated again after `change`, now that the displays look
+    /// like `now`; see [`can_reapply`]. False when nothing is held.
     #[must_use]
-    pub fn arrangement_matches(&self, now: Option<&Geometry>) -> bool {
+    pub fn can_reapply(&self, change: Change, now: Option<&Geometry>) -> bool {
         match &self.state {
             State::Held { geometry, .. } | State::Pending { geometry, .. } => {
-                arrangement_matches(geometry, now)
+                can_reapply(change, geometry, now)
             }
             State::Released => false,
         }
     }
 
-    /// Activates the current hold again (displays or Spaces changed), swapping restrictions.
-    /// The caller must first check [`Controller::arrangement_matches`].
+    /// Activates the current hold again after a display change, swapping restrictions. The
+    /// caller must first check [`Controller::can_reapply`].
     pub fn reapply(&mut self, now: Instant) -> Outcome {
         match &self.state {
             State::Held { hold, geometry, .. } | State::Pending { hold, geometry, .. } => {
@@ -1255,12 +1273,29 @@ mod tests {
     #[test]
     fn the_controller_reports_whether_the_held_arrangement_still_matches() {
         let mut controller = Controller::new(FakeEngine::default());
-        assert!(!controller.arrangement_matches(Some(&geo(500.0))));
         controller.hold(hold_of(&[OWN]), geo(500.0), now());
-        assert!(controller.arrangement_matches(Some(&geo(500.0))));
         let other = with_external(bar(-1920.0, 0.0, 1920.0));
-        assert!(!controller.arrangement_matches(Some(&other)));
-        assert!(!controller.arrangement_matches(None));
+        assert!(!controller.can_reapply(Change::Displays, Some(&other)));
+        assert!(!controller.can_reapply(Change::Displays, None));
+    }
+
+    #[test]
+    fn a_space_change_never_reuses_the_list_even_on_the_same_geometry() {
+        let held = with_external(bar(-1920.0, 0.0, 1920.0));
+        assert!(can_reapply(Change::Displays, &held, Some(&held)));
+        // Another Space can show other apps at other positions behind identical rectangles.
+        assert!(!can_reapply(Change::Space, &held, Some(&held)));
+        assert!(!can_reapply(Change::Space, &geo(500.0), Some(&geo(500.0))));
+        assert!(!can_reapply(Change::Displays, &held, Some(&geo(500.0))));
+    }
+
+    #[test]
+    fn the_controller_expands_on_a_space_change_with_the_same_geometry() {
+        let mut controller = Controller::new(FakeEngine::default());
+        assert!(!controller.can_reapply(Change::Displays, Some(&geo(500.0))));
+        controller.hold(hold_of(&[OWN]), geo(500.0), now());
+        assert!(controller.can_reapply(Change::Displays, Some(&geo(500.0))));
+        assert!(!controller.can_reapply(Change::Space, Some(&geo(500.0))));
     }
 
     #[test]

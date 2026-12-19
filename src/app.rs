@@ -7,6 +7,7 @@ use crate::core::config::{Config, SavedItem, Section};
 use crate::core::l10n::{Lang, Text};
 use crate::core::layout::{self, Dividers, MenuBarItem, unique_item};
 use crate::core::login::LoginRequest;
+use crate::core::native_visibility::Change;
 use crate::core::permissions::Permission;
 use crate::core::shortcut::{self, Modifiers};
 use crate::platform::hotkey::Hotkey;
@@ -128,7 +129,7 @@ define_class!(
                 if MainThreadMarker::new().is_some()
                     && let Some(delegate) = delegate.load()
                 {
-                    delegate.revalidate_geometry();
+                    delegate.revalidate_geometry(Change::Space);
                 }
             });
             // SAFETY: The center copies the block and delivers it on the main queue.
@@ -157,7 +158,7 @@ define_class!(
         }
         #[unsafe(method(applicationDidChangeScreenParameters:))]
         fn display_configuration_changed(&self, _notification: &NSNotification) {
-            self.revalidate_geometry();
+            self.revalidate_geometry(Change::Displays);
         }
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
@@ -603,11 +604,11 @@ impl AppDelegate {
         let _ = status.apply_always_hidden(self.mtm(), false);
     }
 
-    fn revalidate_geometry(&self) {
+    fn revalidate_geometry(&self, change: Change) {
         let Some(status) = self.ivars().status_bar.get() else {
             return;
         };
-        if self.reapply_native() {
+        if self.reapply_native(change) {
             return;
         }
         let visibility = self.ivars().bar.borrow().visibility();
