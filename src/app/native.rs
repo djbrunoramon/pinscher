@@ -129,6 +129,9 @@ impl AppDelegate {
                     Refusal::UnnamedPartialRead => {
                         self.set_warning(Text::WarningNativeUnreadableApp);
                     }
+                    Refusal::VisibleAppOutsideApplications => {
+                        self.set_warning(Text::WarningNativeAppOutsideApplications);
+                    }
                     _ => {}
                 }
                 self.recover_native_expanded();

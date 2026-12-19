@@ -86,6 +86,8 @@ pub fn mode(env: Environment) -> Mode {
 pub struct AppRead {
     /// The app's bundle identifier, or `None` when it has none.
     pub bundle: Option<String>,
+    /// Where the app's bundle is on disk. Only checked against `/Applications`; never logged.
+    pub path: Option<String>,
     /// Item frames in Accessibility's global coordinates (origin top-left).
     pub frames: Vec<Rect>,
     /// False when the app or one of its items did not answer, so some sides are unknown.
@@ -124,6 +126,9 @@ pub enum Refusal {
     /// An app could not be read completely and has no usable bundle id, so it cannot be kept
     /// visible.
     UnnamedPartialRead,
+    /// An app that must stay visible runs outside `/Applications`, where macOS hides allowed
+    /// apps anyway.
+    VisibleAppOutsideApplications,
     /// Pinscher's own bundle id is unusable; its icon could disappear.
     InvalidOwnBundle,
     /// No other app's item was read, so the read probably failed.
@@ -216,13 +221,19 @@ pub fn allow_list(
             visible |= side(frame, geometry, separator)? == Some(Side::Visible);
         }
         let bundle = usable(app.bundle.as_deref());
-        if !app.complete {
-            bundles.push(bundle.ok_or(Refusal::UnnamedPartialRead)?.to_owned());
+        let keep = if !app.complete {
+            bundle.ok_or(Refusal::UnnamedPartialRead)?
         } else if visible {
-            bundles.push(bundle.ok_or(Refusal::UnnamedVisibleItem)?.to_owned());
+            bundle.ok_or(Refusal::UnnamedVisibleItem)?
         } else if let Some(bundle) = bundle.filter(|bundle| is_system(bundle)) {
-            bundles.push(bundle.to_owned());
+            bundle
+        } else {
+            continue;
+        };
+        if !is_system(keep) && !app.path.as_deref().is_some_and(keeps_allowed_apps) {
+            return Err(Refusal::VisibleAppOutsideApplications);
         }
+        bundles.push(keep.to_owned());
     }
     bundles.sort();
     bundles.dedup();
@@ -230,6 +241,12 @@ pub fn allow_list(
         system_items: SYSTEM_ITEMS.collect(),
         bundles,
     })
+}
+
+/// Whether macOS keeps an allowed app at `path` visible: inside `/Applications` (measured) or
+/// macOS's own `/System` (Apple's agents).
+fn keeps_allowed_apps(path: &str) -> bool {
+    (path.starts_with("/Applications/") || path.starts_with("/System/")) && !path.contains("/../")
 }
 
 /// Number of apps with icons on both sides. macOS hides an app's icons together, so these stay
@@ -687,6 +704,7 @@ mod tests {
     fn item_at(bundle: &str, x: f64, y: f64) -> AppRead {
         AppRead {
             bundle: Some(bundle.to_owned()),
+            path: Some(format!("/Applications/{bundle}.app")),
             frames: vec![frame(x, y)],
             complete: true,
         }
@@ -695,6 +713,7 @@ mod tests {
     fn partial(bundle: Option<&str>, frames: Vec<Rect>) -> AppRead {
         AppRead {
             bundle: bundle.map(str::to_owned),
+            path: bundle.map(|bundle| format!("/Applications/{bundle}.app")),
             frames,
             complete: false,
         }
@@ -837,6 +856,7 @@ mod tests {
     fn apps_without_items_are_ignored() {
         let none = AppRead {
             bundle: Some("com.example.none".to_owned()),
+            path: None,
             frames: vec![],
             complete: true,
         };
@@ -846,6 +866,54 @@ mod tests {
             OWN,
         );
         assert_eq!(hold.unwrap().bundles, [OWN]);
+    }
+
+    #[test]
+    fn a_visible_app_outside_applications_refuses() {
+        // Measured: macOS hides an allowed app that runs outside /Applications.
+        for path in [
+            Some("/Users/someone/Applications/Tool.app"),
+            Some("/tmp/Tool.app"),
+            Some("/Applications/../tmp/Tool.app"),
+            None,
+        ] {
+            let mut tool = item("com.example.tool", 900.0);
+            tool.path = path.map(str::to_owned);
+            assert_eq!(
+                allow_list(&[tool.clone()], Some(&geo(500.0)), OWN),
+                Err(Refusal::VisibleAppOutsideApplications),
+                "{path:?}"
+            );
+            // Partly read apps are kept visible, so the same rule applies.
+            tool.complete = false;
+            assert_eq!(
+                allow_list(&[item("com.example.a", 1.0), tool], Some(&geo(500.0)), OWN),
+                Err(Refusal::VisibleAppOutsideApplications)
+            );
+        }
+    }
+
+    #[test]
+    fn a_hidden_app_outside_applications_is_fine() {
+        let mut tool = item("com.example.tool", 100.0);
+        tool.path = Some("/Users/someone/Applications/Tool.app".to_owned());
+        assert_eq!(
+            allow_list(&[tool], Some(&geo(500.0)), OWN).unwrap().bundles,
+            [OWN]
+        );
+    }
+
+    #[test]
+    fn visible_apps_in_applications_or_from_macos_are_fine() {
+        let mut nested = item("com.example.helper", 900.0);
+        nested.path = Some("/Applications/Tool.app/Contents/Library/Helper.app".to_owned());
+        let mut apple = item("com.apple.TextInputMenuAgent", 900.0);
+        apple.path = Some("/System/Library/CoreServices/TextInputMenuAgent.app".to_owned());
+        let hold = allow_list(&[nested, apple], Some(&geo(500.0)), OWN).unwrap();
+        assert_eq!(
+            hold.bundles,
+            ["com.apple.TextInputMenuAgent", "com.example.helper", OWN]
+        );
     }
 
     #[test]
@@ -914,6 +982,7 @@ mod tests {
     fn refuses_when_a_visible_item_cannot_be_named() {
         let items = [AppRead {
             bundle: None,
+            path: None,
             frames: vec![frame(900.0, 2.0)],
             complete: true,
         }];
@@ -942,6 +1011,7 @@ mod tests {
     fn unnamed_items_on_the_hidden_side_are_simply_hidden() {
         let items = [AppRead {
             bundle: None,
+            path: None,
             frames: vec![frame(100.0, 2.0)],
             complete: true,
         }];

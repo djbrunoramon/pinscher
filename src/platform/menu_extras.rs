@@ -69,6 +69,10 @@ pub fn app_items() -> Vec<AppRead> {
             continue;
         }
         let bundle = app.bundleIdentifier().map(|id| id.to_string());
+        let path = app
+            .bundleURL()
+            .and_then(|url| url.path())
+            .map(|path| path.to_string());
         let children = match child_reads(owner_pid) {
             Ok(children) => children,
             Err(AXError::NoValue | AXError::AttributeUnsupported | AXError::NotImplemented) => {
@@ -77,6 +81,7 @@ pub fn app_items() -> Vec<AppRead> {
             Err(_) => {
                 apps.push(AppRead {
                     bundle,
+                    path,
                     frames: Vec::new(),
                     complete: false,
                 });
@@ -89,6 +94,7 @@ pub fn app_items() -> Vec<AppRead> {
             .collect();
         apps.push(AppRead {
             bundle,
+            path,
             complete: frames.iter().all(Option::is_some),
             frames: frames.into_iter().flatten().collect(),
         });
