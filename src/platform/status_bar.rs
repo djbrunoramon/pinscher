@@ -3,7 +3,7 @@
 //! Holds no decisions: `core::bar` decides, this module only reads positions and applies state.
 
 use crate::core::bar::{
-    Blocked, ItemPosition, Layout, Screen, safe_collapsed_length, same_screen_layout,
+    BarSpace, Blocked, ItemPosition, Layout, Screen, safe_collapsed_length, same_screen_layout,
 };
 use crate::core::l10n::{Lang, Text, text};
 use objc2::MainThreadMarker;
@@ -126,8 +126,14 @@ impl StatusBar {
                 return Err(Blocked::LayoutUnknown);
             }
             safe_collapsed_length(
-                &affected,
-                trailing,
+                &affected
+                    .iter()
+                    .map(|&screen| BarSpace {
+                        screen,
+                        // AppKit exposes our divider's frame on the source bar only.
+                        trailing: (screen == separator.screen).then_some(trailing),
+                    })
+                    .collect::<Vec<_>>(),
                 thin.get().ok_or(Blocked::NoSafeLength)?,
             )
             .ok_or(Blocked::NoSafeLength)
@@ -303,7 +309,7 @@ fn set_symbol(button: &NSStatusBarButton, symbol: &str, description: &str) {
 
 fn apply_length(item: &NSStatusItem, mtm: MainThreadMarker, length: Option<f64>) {
     let requested = length.unwrap_or(NSVariableStatusItemLength);
-    if (item.length() - requested).abs() > f64::EPSILON {
+    if length_needs_update(item.length(), requested) {
         item.setLength(requested);
         if let Some(button) = item.button(mtm) {
             button.setImagePosition(if length.is_some() {
@@ -363,4 +369,24 @@ fn screen_geometry(screen: &NSScreen) -> Option<Screen> {
 
 fn left_edge(item: &NSStatusItem, mtm: MainThreadMarker) -> Option<f64> {
     Some(item_window(item, mtm)?.frame().origin.x)
+}
+
+fn length_needs_update(current: f64, requested: f64) -> bool {
+    !current.is_finite() || (current - requested).abs() > f64::EPSILON
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_writes_variable_length_when_current_length_is_invalid() {
+        for current in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(length_needs_update(current, NSVariableStatusItemLength));
+        }
+        assert!(!length_needs_update(
+            NSVariableStatusItemLength,
+            NSVariableStatusItemLength
+        ));
+    }
 }

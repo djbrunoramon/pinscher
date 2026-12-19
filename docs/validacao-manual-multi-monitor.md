@@ -10,6 +10,8 @@ A suíte sem GUI verifica o limite combinado, coordenadas da mesma tela e a tran
 
 ## Matriz física
 
+Com uma única barra mensurável, o app continua tentando recolher pelo limite dessa barra. Com Spaces separados e mais de uma barra relevante, espere que o Pinscher permaneça expandido ou volte a expandir após conectar o monitor. O AppKit fornece a posição do separador na barra de origem, sem uma medida equivalente para as demais. Por exemplo, um trecho de 440 pt com reserva real de 200 pt só permite 240 pt, mesmo que a reserva na origem seja de 100 pt. A política atual pede expansão quando falta essa medida.
+
 | Configuração | O que observar |
 |---|---|
 | Só a tela interna | Teste com um app ativo de menus curtos e outro de menus longos. No MacBook com notch, observe o trecho à direita da câmera. Se estiver disponível, repita em uma janela com o modo de ajuste abaixo da câmera e depois restaure a opção. |
@@ -24,6 +26,6 @@ Um resultado seguro quando o layout deixa de ser verificável é o retorno dos s
 ## O que colher do log
 
 - Em `separator geometry`, anote `icon_screen`, `separator_screen`, `screen_width` em pontos, `requested_length` e `reason`. Os números de tela são identificadores locais, úteis para comparar linhas da mesma execução.
-- Em `recovering expanded menu bar`, anote o motivo. `LayoutUnknown` indica que faltou uma posição confiável ou as telas divergem. `SeparatorRightOfIcon` indica ordem inválida. `NoSafeLength` indica que as medidas não permitem alargar com segurança. Na recuperação, a largura pedida ao AppKit volta a comprimento variável (`-1`).
+- Em `recovering expanded menu bar`, anote o motivo. `LayoutUnknown` indica que faltou uma posição confiável ou as telas divergem. `SeparatorRightOfIcon` indica ordem inválida. `NoSafeLength` indica reserva desconhecida em alguma barra, medida inválida ou espaço insuficiente para alargar com segurança. Na recuperação, a largura pedida ao AppKit volta a comprimento variável (`-1`).
 - Correlacione com `toggle` ou `auto-hide timer fired`, quando houver. Anote o passo da matriz e o que cada barra mostrou. O log informa o comprimento pedido, enquanto a largura efetivamente aplicada e o deslocamento são observações da interface. Se precisar do log unificado, use `/usr/bin/log stream --level debug --predicate 'subsystem == "io.github.djbrunoramon.pinscher"'`.
 - Compartilhe apenas as linhas e observações necessárias, sem nomes de apps, caminhos pessoais ou capturas com conteúdo da interface.

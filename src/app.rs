@@ -15,7 +15,7 @@ use crate::platform::status_bar::StatusBar;
 use crate::platform::{capture::CaptureCache, events::Drag, secondary_bar::SecondaryBar};
 use crate::platform::{language, login_item, paths, timer::Timer};
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
@@ -23,7 +23,7 @@ use objc2_app_kit::{
     NSEventMask, NSEventModifierFlags, NSEventType, NSPopUpButton, NSStepper, NSWindowDelegate,
     NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
 };
-use objc2_foundation::{NSNotification, NSNumber, NSObject, NSObjectProtocol};
+use objc2_foundation::{NSNotification, NSNumber, NSObject, NSObjectProtocol, NSOperationQueue};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 use std::ptr::NonNull;
@@ -35,6 +35,7 @@ pub struct Ivars {
     config_path: OnceCell<Option<PathBuf>>,
     config: RefCell<Config>,
     status_bar: OnceCell<StatusBar>,
+    space_observer: OnceCell<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     hotkey: RefCell<Option<Hotkey>>,
     settings: OnceCell<SettingsWindow>,
     recording_shortcut: Cell<bool>,
@@ -111,16 +112,25 @@ define_class!(
             }
             let _ = self.ivars().status_bar.set(status_bar);
             let center = NSWorkspace::sharedWorkspace().notificationCenter();
-            // SAFETY: AppDelegate implements spaceChanged: with one NSNotification parameter.
-            // The notification center keeps a zeroing reference to the delegate.
-            unsafe {
-                center.addObserver_selector_name_object(
-                    self.as_target(),
-                    sel!(spaceChanged:),
+            let delegate = Weak::new(self);
+            let callback = RcBlock::new(move |_: NonNull<NSNotification>| {
+                if MainThreadMarker::new().is_some()
+                    && let Some(delegate) = delegate.load()
+                {
+                    delegate.revalidate_geometry();
+                }
+            });
+            // SAFETY: The center copies the block and delivers it on the main queue.
+            // Only that queue loads the weak AppDelegate and calls its AppKit methods.
+            let observer = unsafe {
+                center.addObserverForName_object_queue_usingBlock(
                     Some(NSWorkspaceActiveSpaceDidChangeNotification),
                     None,
-                );
-            }
+                    Some(&NSOperationQueue::mainQueue()),
+                    &callback,
+                )
+            };
+            let _ = self.ivars().space_observer.set(observer);
             self.configure_always_hidden();
             self.configure_advanced_timer();
 
@@ -136,14 +146,19 @@ define_class!(
         fn display_configuration_changed(&self, _notification: &NSNotification) {
             self.revalidate_geometry();
         }
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _notification: &NSNotification) {
+            if let Some(observer) = self.ivars().space_observer.get() {
+                let observer: &ProtocolObject<dyn NSObjectProtocol> = observer;
+                // SAFETY: This is the token returned by this workspace notification center.
+                unsafe {
+                    NSWorkspace::sharedWorkspace().notificationCenter().removeObserver(observer.as_ref());
+                }
+            }
+        }
     }
 
     impl AppDelegate {
-        #[unsafe(method(spaceChanged:))]
-        fn space_changed(&self, _notification: &NSNotification) {
-            self.revalidate_geometry();
-        }
-
         #[unsafe(method(hotkeyPressed:))]
         fn hotkey_pressed(&self, _sender: Option<&AnyObject>) {
             self.toggle();

@@ -76,40 +76,48 @@ pub fn same_screen_layout(icon: ItemPosition, separator: ItemPosition) -> Option
     })
 }
 
-/// Caps the legacy length by the room left on every affected screen. The observed
-/// trailing space is reserved on each bar. All coordinates remain in points; scale
-/// rounds the cap down to a device pixel. Missing bounds or no room to grow means
-/// leaving both dividers thin.
+#[derive(Debug, Clone, Copy)]
+pub struct BarSpace {
+    pub screen: Screen,
+    pub trailing: Option<f64>,
+}
+
+/// Caps the legacy length by the measured space on each affected bar.
+/// Coordinates remain in points. The scale rounds each cap down to a device pixel.
+/// Without a measured reserve on every bar or room to grow, leave both dividers thin.
 #[must_use]
-pub fn safe_collapsed_length(screens: &[Screen], trailing: f64, thin: f64) -> Option<f64> {
-    if screens.is_empty()
-        || !trailing.is_finite()
-        || trailing < 0.0
-        || !thin.is_finite()
-        || thin <= 0.0
-    {
+pub fn safe_collapsed_length(bars: &[BarSpace], thin: f64) -> Option<f64> {
+    // Above 2^53, f64 cannot distinguish consecutive whole pixels.
+    const MAX_EXACT_PIXELS: f64 = 9_007_199_254_740_992.0;
+    if bars.is_empty() || !thin.is_finite() || thin <= 0.0 {
         return None;
     }
-    screens
-        .iter()
-        .try_fold(COLLAPSED_MAX_LENGTH, |limit, screen| {
-            let width = screen.width?;
-            let left = screen.usable_left - screen.x;
-            if !width.is_finite()
-                || !(0.0..width).contains(&left)
-                || !screen.scale.is_finite()
-                || screen.scale < 1.0
-            {
-                return None;
-            }
-            let room = width - left - trailing;
-            let cap = collapsed_length(width).min(room);
-            if cap <= thin {
-                return None;
-            }
-            let rounded = (cap * screen.scale).floor() / screen.scale;
-            (rounded > thin).then_some(limit.min(rounded))
-        })
+    bars.iter().try_fold(COLLAPSED_MAX_LENGTH, |limit, bar| {
+        let screen = bar.screen;
+        let width = screen.width?;
+        let trailing = bar.trailing?;
+        let left = screen.usable_left - screen.x;
+        if !width.is_finite()
+            || !trailing.is_finite()
+            || trailing < 0.0
+            || !(0.0..width).contains(&left)
+            || !screen.scale.is_finite()
+            || screen.scale < 1.0
+        {
+            return None;
+        }
+        let room = width - left - trailing;
+        let cap = collapsed_length(width).min(room);
+        if cap <= thin {
+            return None;
+        }
+        let pixels = cap * screen.scale;
+        if !pixels.is_finite() || pixels > MAX_EXACT_PIXELS {
+            return None;
+        }
+        let rounded = pixels.floor() / screen.scale;
+        (rounded.is_finite() && rounded > thin).then_some(limit.min(rounded.min(cap)))
+    })
 }
 
 /// Horizontal screen position (left edge, in points) of the items Pinscher owns.
@@ -356,6 +364,74 @@ impl Bar {
 mod tests {
     use super::*;
 
+    #[test]
+    fn uses_each_bars_reservation_or_expands_when_unmeasured() {
+        let source = BarSpace {
+            screen: EXTERNAL,
+            trailing: Some(100.0),
+        };
+        let target = BarSpace {
+            screen: Screen {
+                usable_left: 1000.0,
+                ..INTERNAL
+            },
+            trailing: Some(200.0),
+        };
+        assert_eq!(safe_collapsed_length(&[source, target], 20.0), Some(240.0));
+        assert_eq!(
+            safe_collapsed_length(
+                &[
+                    source,
+                    BarSpace {
+                        trailing: None,
+                        ..target
+                    }
+                ],
+                20.0
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn unsafe_pixel_conversion_refuses_collapse() {
+        for scale in [
+            f64::MAX,
+            f64::from(f32::MAX),
+            1e100,
+            f64::INFINITY,
+            f64::NAN,
+        ] {
+            let screen = Screen {
+                usable_left: 1000.0,
+                scale,
+                ..INTERNAL
+            };
+            assert_eq!(
+                safe_collapsed_length(
+                    &[BarSpace {
+                        screen,
+                        trailing: Some(100.0)
+                    }],
+                    20.0
+                ),
+                None,
+                "scale {scale}"
+            );
+        }
+    }
+
+    fn with_uniform_reservation(screens: &[Screen], trailing: f64, thin: f64) -> Option<f64> {
+        let bars: Vec<_> = screens
+            .iter()
+            .map(|&screen| BarSpace {
+                screen,
+                trailing: Some(trailing),
+            })
+            .collect();
+        safe_collapsed_length(&bars, thin)
+    }
+
     const INTERNAL: Screen = Screen {
         number: 1,
         x: 0.0,
@@ -375,10 +451,16 @@ mod tests {
 
     #[test]
     fn collapse_length_respects_every_affected_screen_in_points() {
-        assert_eq!(safe_collapsed_length(&[INTERNAL], 100.0, 20.0), Some(648.0));
-        assert_eq!(safe_collapsed_length(&[EXTERNAL], 100.0, 20.0), Some(900.0));
         assert_eq!(
-            safe_collapsed_length(&[EXTERNAL, INTERNAL], 100.0, 20.0),
+            with_uniform_reservation(&[INTERNAL], 100.0, 20.0),
+            Some(648.0)
+        );
+        assert_eq!(
+            with_uniform_reservation(&[EXTERNAL], 100.0, 20.0),
+            Some(900.0)
+        );
+        assert_eq!(
+            with_uniform_reservation(&[EXTERNAL, INTERNAL], 100.0, 20.0),
             Some(648.0)
         );
     }
@@ -390,12 +472,12 @@ mod tests {
             ..INTERNAL
         };
         assert_eq!(
-            safe_collapsed_length(&[screen, EXTERNAL], 100.0, 20.0),
+            with_uniform_reservation(&[screen, EXTERNAL], 100.0, 20.0),
             Some(449.5)
         );
         for usable_left in [1340.0, 1339.0, 1320.0] {
             assert_eq!(
-                safe_collapsed_length(
+                with_uniform_reservation(
                     &[Screen {
                         usable_left,
                         ..screen
@@ -412,13 +494,13 @@ mod tests {
     fn unverified_width_or_removed_screen_prevents_collapse() {
         for width in [None, Some(0.0), Some(f64::NAN)] {
             assert_eq!(
-                safe_collapsed_length(&[Screen { width, ..INTERNAL }], 100.0, 20.0),
+                with_uniform_reservation(&[Screen { width, ..INTERNAL }], 100.0, 20.0),
                 None
             );
         }
-        assert_eq!(safe_collapsed_length(&[], 100.0, 20.0), None);
+        assert_eq!(with_uniform_reservation(&[], 100.0, 20.0), None);
         assert_eq!(
-            safe_collapsed_length(&[INTERNAL, EXTERNAL], 1420.0, 20.0),
+            with_uniform_reservation(&[INTERNAL, EXTERNAL], 1420.0, 20.0),
             None
         );
     }
@@ -470,7 +552,7 @@ mod tests {
             bar.collapse(Some(ORDERED)),
             Action::Apply(Visibility::Collapsed)
         );
-        assert_eq!(safe_collapsed_length(&[], 100.0, 20.0), None);
+        assert_eq!(with_uniform_reservation(&[], 100.0, 20.0), None);
         assert_eq!(bar.recover_expanded(), Action::Apply(Visibility::Expanded));
         assert_eq!(bar.visibility(), Visibility::Expanded);
         assert!(bar.revealing_all());
