@@ -81,6 +81,28 @@ pub fn mode(env: Environment) -> Mode {
     Mode::Separator(fallback)
 }
 
+/// Whether a method's Objective-C types, as the runtime reports them (return type first, then
+/// every argument including `self` and `_cmd`), are the ones `expected`. Type qualifiers, class
+/// names on objects and block signatures are ignored; an object never matches a block.
+#[must_use]
+pub fn types_match(observed: &[&str], expected: &[&str]) -> bool {
+    fn normalize(encoding: &str) -> &str {
+        let bare = encoding.trim_start_matches(['r', 'n', 'N', 'o', 'O', 'R', 'V']);
+        if bare.starts_with("@?") {
+            "@?"
+        } else if bare.starts_with('@') {
+            "@"
+        } else {
+            bare
+        }
+    }
+    observed.len() == expected.len()
+        && observed
+            .iter()
+            .zip(expected)
+            .all(|(observed, expected)| normalize(observed) == *expected)
+}
+
 /// Another app's status items, read through Accessibility while nothing is hidden.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppRead {
@@ -717,6 +739,42 @@ mod tests {
             frames,
             complete: false,
         }
+    }
+
+    #[test]
+    fn method_types_match_the_contract_seen_on_macos_27() {
+        // As read from MenuBarClientCore on macOS 27.0.1 (method_getTypeEncoding without offsets).
+        assert!(types_match(
+            &["@", "@", ":", "@", "@"],
+            &["@", "@", ":", "@", "@"]
+        ));
+        assert!(types_match(
+            &["v", "@", ":", "@", "@?"],
+            &["v", "@", ":", "@", "@?"]
+        ));
+        assert!(types_match(&["v", "@", ":"], &["v", "@", ":"]));
+        // Extended encodings and qualifiers still match.
+        assert!(types_match(
+            &["Vv", "@", ":", "@\"NSArray\"", "@?<v@?@\"NSError\">"],
+            &["v", "@", ":", "@", "@?"]
+        ));
+    }
+
+    #[test]
+    fn a_changed_contract_does_not_match() {
+        let expected = ["v", "@", ":", "@", "@?"];
+        // A block became an object.
+        assert!(!types_match(&["v", "@", ":", "@", "@"], &expected));
+        // An object became an integer.
+        assert!(!types_match(&["v", "@", ":", "q", "@?"], &expected));
+        // An argument was added or removed.
+        assert!(!types_match(&["v", "@", ":", "@"], &expected));
+        assert!(!types_match(&["v", "@", ":", "@", "@?", "@"], &expected));
+        // The return type changed.
+        assert!(!types_match(&["B", "@", ":", "@", "@?"], &expected));
+        assert!(!types_match(&[], &expected));
+        // An object is not a block either way.
+        assert!(!types_match(&["@?"], &["@"]));
     }
 
     #[test]

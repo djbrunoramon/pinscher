@@ -3,16 +3,16 @@
 //! **Private API.** The framework is the one behind assessment (exam) mode. It is resolved at
 //! runtime with `dlopen` and looked up by class and selector name, so a macOS build that changes
 //! or removes it reports "unavailable" instead of crashing. Nothing is called before every class
-//! and selector is confirmed present. The technique comes from the open-source Hidden Bar (MIT,
-//! consolelabs/hidden at 60449e8, `HBNativeVisibilityShim.m`), reimplemented here; it is not
-//! known to be what Bartender uses. See `docs/risco-api-privada.md`.
+//! and selector is confirmed present with the expected argument and return types. The technique
+//! comes from the open-source Hidden Bar (MIT, consolelabs/hidden at 60449e8,
+//! `HBNativeVisibilityShim.m`), reimplemented here; it is not known to be what Bartender uses. See `docs/risco-api-privada.md`.
 //!
 //! The restriction lives as long as the `MBAssessmentModeAssertion` object and the process: macOS
 //! drops it when the holding process exits (checked on 27.0.1, also after `SIGKILL`).
 //!
 //! No decisions here: `core::native_visibility` decides what to hold and when.
 
-use crate::core::native_visibility::{EngineError, Hold, VisibilityEngine};
+use crate::core::native_visibility::{EngineError, Hold, VisibilityEngine, types_match};
 use crate::platform::native_marker;
 use block2::RcBlock;
 use objc2::rc::{Allocated, Retained};
@@ -52,7 +52,31 @@ fn invalidate_selector() -> Sel {
     sel!(invalidate)
 }
 
-/// Both private classes, once every needed selector has been confirmed.
+/// Expected types, return first, then `self`, `_cmd` and each argument (checked on 27.0.1).
+const CONFIGURATION_INIT_TYPES: &[&str] = &["@", "@", ":", "@", "@"];
+const ACTIVATE_TYPES: &[&str] = &["v", "@", ":", "@", "@?"];
+const INVALIDATE_TYPES: &[&str] = &["v", "@", ":"];
+/// `nativeActivated:` on the app delegate takes one `NSNumber` and returns nothing.
+const DELIVER_TYPES: &[&str] = &["v", "@", ":", "@"];
+
+/// Whether instances of `class` implement `selector` with the `expected` types.
+fn implements(class: &AnyClass, selector: Sel, expected: &[&str]) -> bool {
+    let Some(method) = class.instance_method(selector) else {
+        return false;
+    };
+    let mut observed = vec![method.return_type().to_string_lossy().into_owned()];
+    observed.extend(
+        (0..method.arguments_count())
+            .map(|index| method.argument_type(index))
+            .map(|encoding| {
+                encoding.map_or_else(String::new, |e| e.to_string_lossy().into_owned())
+            }),
+    );
+    let observed: Vec<&str> = observed.iter().map(String::as_str).collect();
+    types_match(&observed, expected)
+}
+
+/// Both private classes, once every needed selector has been confirmed with its signature.
 fn classes() -> Option<(&'static AnyClass, &'static AnyClass)> {
     // SAFETY: the path is a NUL-terminated constant; dlopen has no other preconditions. A system
     // framework that is missing or refuses to load returns null, which is handled. The handle
@@ -63,9 +87,12 @@ fn classes() -> Option<(&'static AnyClass, &'static AnyClass)> {
     }
     let configuration = AnyClass::get(CONFIGURATION)?;
     let assertion = AnyClass::get(ASSERTION)?;
-    (configuration.responds_to(configuration_init())
-        && assertion.responds_to(activate_selector())
-        && assertion.responds_to(invalidate_selector()))
+    (implements(
+        configuration,
+        configuration_init(),
+        CONFIGURATION_INIT_TYPES,
+    ) && implements(assertion, activate_selector(), ACTIVATE_TYPES)
+        && implements(assertion, invalidate_selector(), INVALIDATE_TYPES))
     .then_some((configuration, assertion))
 }
 
@@ -180,12 +207,21 @@ extern "C" fn deliver(context: *mut c_void) {
     let Ok(generation) = i64::try_from(generation) else {
         return;
     };
+    let selector = sel!(nativeActivated:);
+    // SAFETY: `respondsToSelector:` is NSObject API and takes a selector.
+    let responds: bool = unsafe { msg_send![&*delegate, respondsToSelector: selector] };
+    let delegate: &AnyObject = delegate.as_ref();
+    if !responds || !implements(delegate.class(), selector, DELIVER_TYPES) {
+        // Without the delegate the deadline in core fails open.
+        tracing::warn!("activation result has no receiver");
+        return;
+    }
     // Positive: success; negative: failure.
     let value = NSNumber::new_i64(if ok { generation } else { -generation });
-    // SAFETY: the delegate is `AppDelegate`, which implements `nativeActivated:` taking an
-    // NSNumber; this runs on the main thread.
+    // SAFETY: the delegate responds to `nativeActivated:` with the signature checked right above
+    // (one object argument, void return); this runs on the main thread.
     unsafe {
-        let _: () = msg_send![&*delegate, nativeActivated: &*value];
+        let _: () = msg_send![delegate, nativeActivated: &*value];
     }
 }
 
