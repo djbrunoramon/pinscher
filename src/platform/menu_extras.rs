@@ -53,10 +53,11 @@ pub fn items() -> Vec<RawItem> {
     items
 }
 
-/// Other apps' status items with their bundle id (or none), for native hiding. Only an app whose
-/// first read says it has no extras menu bar is left out. An app that did not answer (timeout, or
-/// any error once its extras menu bar was found), or that has an item whose frame could not be
-/// read, comes back incomplete. Never requests permission. Bundle ids only feed the
+/// Every other running app with its bundle id (or none), bundle path and status items, for native
+/// hiding. An app whose first read says it has no extras menu bar comes back complete with no
+/// items, so a second copy of a visible app is still seen. An app that did not answer (timeout,
+/// or any error once its extras menu bar was found), or that has an item whose frame could not be
+/// read, comes back incomplete. Never requests permission. Bundle ids and paths only feed the
 /// allow-list and are never logged.
 #[must_use]
 pub fn app_items() -> Vec<AppRead> {
@@ -76,9 +77,13 @@ pub fn app_items() -> Vec<AppRead> {
                 .and_then(|url| url.path())
                 .map(|p| p.to_string()),
         );
-        if let Some(read) = app_read(&Ax, &ax_app(owner_pid), bundle, path, resolved_path) {
-            apps.push(read);
-        }
+        apps.push(app_read(
+            &Ax,
+            &ax_app(owner_pid),
+            bundle,
+            path,
+            resolved_path,
+        ));
     }
     apps
 }
@@ -232,45 +237,50 @@ fn extras_children<S: ExtrasSource>(
         .collect())
 }
 
-/// One app's read for native hiding: `None` when it has no extras menu bar, incomplete when any
-/// read failed or an item's frame could not be read.
+/// One app's read for native hiding: complete with no items when it has no extras menu bar,
+/// incomplete when any read failed or an item's frame could not be read. Bundle id and path are
+/// always kept, so the copy check sees every running copy.
 fn app_read<S: ExtrasSource>(
     source: &S,
     app: &S::Element,
     bundle: Option<String>,
     path: Option<String>,
     resolve: impl Fn(&str) -> Option<String>,
-) -> Option<AppRead> {
+) -> AppRead {
     let children = match extras_children(source, app) {
-        Err(ExtrasError::Absent(_)) => return None,
-        read => read,
-    };
-    // Only apps with items pay for asking macOS where their bundle id resolves.
-    let resolved = bundle.as_deref().and_then(resolve);
-    let children = match children {
-        Ok(children) => children,
-        Err(ExtrasError::Absent(_)) => return None,
-        Err(ExtrasError::Failed(_)) => {
-            return Some(AppRead {
+        Err(ExtrasError::Absent(_)) => {
+            return AppRead {
                 bundle,
                 path,
-                resolved,
+                resolved: None,
                 frames: Vec::new(),
-                complete: false,
-            });
+                complete: true,
+            };
         }
+        read => read,
+    };
+    // Only apps with an extras menu bar pay for asking macOS where their bundle id resolves.
+    let resolved = bundle.as_deref().and_then(resolve);
+    let Ok(children) = children else {
+        return AppRead {
+            bundle,
+            path,
+            resolved,
+            frames: Vec::new(),
+            complete: false,
+        };
     };
     let frames: Vec<Option<Rect>> = children
         .iter()
         .map(|child| child.as_ref().and_then(|child| source.frame(child)))
         .collect();
-    Some(AppRead {
+    AppRead {
         bundle,
         path,
         resolved,
         complete: frames.iter().all(Option::is_some),
         frames: frames.into_iter().flatten().collect(),
-    })
+    }
 }
 
 fn timeout(element: &AXUIElement) -> Result<(), AXError> {
@@ -396,7 +406,7 @@ mod tests {
         }
     }
 
-    fn reads(source: &FakeAx) -> Vec<Option<AppRead>> {
+    fn reads(source: &FakeAx) -> Vec<AppRead> {
         (0..source.apps.len())
             .map(|index| {
                 app_read(
@@ -411,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_missing_extras_bar_means_no_items() {
+    fn a_missing_extras_bar_is_a_complete_read_without_items() {
         for code in [
             AXError::NoValue,
             AXError::AttributeUnsupported,
@@ -424,8 +434,18 @@ mod tests {
                 ],
             };
             let reads = reads(&source);
-            assert!(reads[0].as_ref().is_some_and(|read| read.complete));
-            assert_eq!(reads[1], None, "{code:?}");
+            assert!(reads[0].complete);
+            assert_eq!(
+                reads[1],
+                AppRead {
+                    bundle: Some("com.example.app1".into()),
+                    path: None,
+                    resolved: None,
+                    frames: Vec::new(),
+                    complete: true,
+                },
+                "{code:?}"
+            );
         }
     }
 
@@ -441,8 +461,8 @@ mod tests {
                 apps: vec![(Ok(()), Ok(vec![Some(item())])), (Ok(()), Err(code))],
             };
             let reads = reads(&source);
-            assert!(reads[0].as_ref().is_some_and(|read| read.complete));
-            let failed = reads[1].as_ref().expect("app must be kept");
+            assert!(reads[0].complete);
+            let failed = &reads[1];
             assert!(!failed.complete, "{code:?}");
             assert_eq!(failed.bundle.as_deref(), Some("com.example.app1"));
         }
@@ -453,11 +473,7 @@ mod tests {
         let source = FakeAx {
             apps: vec![(Err(AXError::CannotComplete), Ok(Vec::new()))],
         };
-        assert!(
-            reads(&source)[0]
-                .as_ref()
-                .is_some_and(|read| !read.complete)
-        );
+        assert!(!reads(&source)[0].complete);
     }
 
     #[test]
@@ -465,7 +481,7 @@ mod tests {
         let source = FakeAx {
             apps: vec![(Ok(()), Ok(vec![Some(item()), None]))],
         };
-        let read = reads(&source)[0].clone().unwrap();
+        let read = reads(&source)[0].clone();
         assert!(!read.complete);
         assert_eq!(read.frames, vec![item()]);
     }
@@ -491,20 +507,66 @@ mod tests {
             resolve,
         );
         assert_eq!(
-            read.unwrap().resolved.as_deref(),
+            read.resolved.as_deref(),
             Some("/Applications/com.example.a.app")
         );
-        assert_eq!(
-            app_read(
-                &source,
-                &Element::App(1),
-                Some("com.example.b".into()),
-                None,
-                resolve
-            ),
-            None
+        let absent = app_read(
+            &source,
+            &Element::App(1),
+            Some("com.example.b".into()),
+            None,
+            resolve,
         );
+        assert_eq!(absent.resolved, None);
         assert_eq!(asked.get(), 1);
+    }
+
+    #[test]
+    fn a_second_copy_without_extras_still_makes_the_visible_copy_ambiguous() {
+        use crate::core::native_visibility::{Geometry, Refusal, allow_list};
+        let visible = Rect { x: 900.0, ..item() };
+        let source = FakeAx {
+            apps: vec![
+                (Ok(()), Ok(vec![Some(visible)])),
+                (Err(AXError::NoValue), Ok(Vec::new())),
+            ],
+        };
+        let tool = "com.example.tool";
+        let system = format!("/Applications/{tool}.app");
+        let running = app_read(
+            &source,
+            &Element::App(0),
+            Some(tool.into()),
+            Some(system.clone()),
+            |_| Some(system.clone()),
+        );
+        let copy = app_read(
+            &source,
+            &Element::App(1),
+            Some(tool.into()),
+            Some("/Users/someone/Tools/Tool.app".into()),
+            |_| Some(system.clone()),
+        );
+        let apps = [running, copy];
+        let bar = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 24.0,
+        };
+        let geometry = Geometry {
+            bars: vec![bar],
+            separator: Rect {
+                x: 500.0,
+                y: 0.0,
+                width: 10.0,
+                height: 24.0,
+            },
+        };
+        assert_eq!(
+            allow_list(&apps, Some(&geometry), "io.github.example.own"),
+            Err(Refusal::AmbiguousAppCopy)
+        );
     }
 
     #[test]

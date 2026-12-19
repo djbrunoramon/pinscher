@@ -254,7 +254,9 @@ pub fn allow_list(
             bundle.ok_or(Refusal::UnnamedPartialRead)?
         } else if visible {
             bundle.ok_or(Refusal::UnnamedVisibleItem)?
-        } else if let Some(bundle) = bundle.filter(|bundle| is_system(bundle)) {
+        } else if let Some(bundle) =
+            bundle.filter(|bundle| is_system(bundle) && !app.frames.is_empty())
+        {
             bundle
         } else {
             continue;
@@ -1013,6 +1015,30 @@ mod tests {
                 Err(Refusal::VisibleAppOutsideApplications)
             );
         }
+    }
+
+    #[test]
+    fn an_app_without_items_only_counts_as_another_copy() {
+        // An app whose first read says it has no extras menu bar arrives complete and empty.
+        let empty = |bundle: &str, path: &str| AppRead {
+            bundle: Some(bundle.to_owned()),
+            path: Some(path.to_owned()),
+            resolved: None,
+            frames: Vec::new(),
+            complete: true,
+        };
+        let tool = item("com.example.tool", 900.0);
+        let copy = empty("com.example.tool", "/Users/someone/Tools/Tool.app");
+        assert_eq!(
+            allow_list(&[tool.clone(), copy], Some(&geo(500.0)), OWN),
+            Err(Refusal::AmbiguousAppCopy)
+        );
+        let finder = empty(
+            "com.apple.finder",
+            "/System/Library/CoreServices/Finder.app",
+        );
+        let hold = allow_list(&[tool, finder], Some(&geo(500.0)), OWN).unwrap();
+        assert_eq!(hold.bundles, ["com.example.tool", OWN]);
     }
 
     #[test]
