@@ -178,7 +178,7 @@ fn en(text: Text) -> &'static str {
         Text::SettingsOpenSystemSettings => "Open System Settings",
         Text::SettingsNativeHiding => "Hide apps natively on macOS 27 (every display)",
         Text::SettingsNativeExplanation => {
-            "macOS removes the apps left of the separator from every menu bar, whatever the display width. This uses a private macOS interface (the approach of the open-source Hidden Bar, not a documented Apple API) and Accessibility to read which apps are on each side. Hiding is per app: all icons of an app hide or show together. While icons are hidden, clicking the clock may not open Notification Center, and the name of the app using the camera or microphone may not show (the colored dot stays). If anything fails, every icon is shown and the separator is used."
+            "Off unless you turn it on. Read this first: while icons are hidden, the name of the app using the camera or microphone may not show next to the colored dot (not yet checked on every Mac), and clicking the clock may not open Notification Center; expanding shows both again. macOS removes the apps left of the separator from every menu bar, whatever the display width. This uses a private macOS interface (the approach of the open-source Hidden Bar, not a documented Apple API) and Accessibility to read which apps are on each side. Hiding is per app: all icons of an app hide or show together. Apps that stay visible must be in the Applications folder. If anything fails, every icon is shown and the separator is used."
         }
         Text::NativeStatusActive => "Native hiding is on.",
         Text::NativeStatusUnsupportedOs => "Native hiding needs macOS 27. The separator is used.",
@@ -302,7 +302,7 @@ fn pt_br(text: Text) -> &'static str {
         Text::SettingsOpenSystemSettings => "Abrir Ajustes do Sistema",
         Text::SettingsNativeHiding => "Ocultar apps de forma nativa no macOS 27 (todas as telas)",
         Text::SettingsNativeExplanation => {
-            "O macOS retira de todas as barras de menus os apps à esquerda do separador, seja qual for a largura da tela. Isso usa uma interface privada do macOS (a técnica do Hidden Bar, projeto aberto, e não uma API documentada pela Apple) e a Acessibilidade para ler em que lado fica cada app. A ocultação é por app: todos os ícones de um app são ocultados ou mostrados juntos. Com ícones ocultos, o clique no relógio pode não abrir a Central de Notificações, e o nome do app que usa câmera ou microfone pode não aparecer (o ponto colorido continua). Se algo falhar, todos os ícones aparecem e o separador é usado."
+            "Desligado até você ligar. Leia antes: com ícones ocultos, o nome do app que usa câmera ou microfone pode não aparecer ao lado do ponto colorido (ainda não verificado em todo Mac), e o clique no relógio pode não abrir a Central de Notificações; expandir devolve os dois. O macOS retira de todas as barras de menus os apps à esquerda do separador, seja qual for a largura da tela. Isso usa uma interface privada do macOS (a técnica do Hidden Bar, projeto aberto, e não uma API documentada pela Apple) e a Acessibilidade para ler em que lado fica cada app. A ocultação é por app: todos os ícones de um app são ocultados ou mostrados juntos. Os apps que ficam visíveis precisam estar na pasta Aplicativos. Se algo falhar, todos os ícones aparecem e o separador é usado."
         }
         Text::NativeStatusActive => "A ocultação nativa está ativa.",
         Text::NativeStatusUnsupportedOs => {
