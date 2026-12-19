@@ -193,6 +193,45 @@ impl StatusBar {
         left_edge(&self.separator, mtm)
     }
 
+    /// Every display's menu bar strip and the separator's frame, in Accessibility's top-left
+    /// global coordinates, for native hiding. `None` when the separator is not on screen.
+    #[must_use]
+    pub fn native_geometry(
+        &self,
+        mtm: MainThreadMarker,
+    ) -> Option<crate::core::native_visibility::Geometry> {
+        let screens = NSScreen::screens(mtm);
+        let primary_top = screens.firstObject()?.frame().max().y;
+        let separator = item_window(&self.separator, mtm)?.frame();
+        let thickness = NSStatusBar::systemStatusBar().thickness();
+        let bars = screens
+            .iter()
+            .map(|screen| {
+                let frame = screen.frame();
+                // The strip above the usable area, or the notch inset, or the system thickness
+                // when the menu bar hides itself.
+                let height = (frame.max().y - screen.visibleFrame().max().y)
+                    .max(screen.safeAreaInsets().top)
+                    .max(thickness);
+                crate::core::layout::Rect {
+                    x: frame.origin.x,
+                    y: primary_top - frame.max().y,
+                    width: frame.size.width,
+                    height,
+                }
+            })
+            .collect();
+        Some(crate::core::native_visibility::Geometry {
+            bars,
+            separator: crate::core::layout::Rect {
+                x: separator.origin.x,
+                y: primary_top - separator.max().y,
+                width: separator.size.width,
+                height: separator.size.height,
+            },
+        })
+    }
+
     #[must_use]
     pub fn always_hidden_x(&self, mtm: MainThreadMarker) -> Option<f64> {
         left_edge(self.always_hidden.borrow().as_ref()?, mtm)

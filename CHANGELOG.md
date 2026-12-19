@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Native hiding on macOS 27: with Accessibility granted, apps left of the separator are removed from every menu bar through a private macOS allow-list, with the separator as fallback and recovery on quit, signals and crashes.
+
 ## [0.1.0] - 2026-11-06
 
 First public release. Early development: the basics are solid, the advanced features are experimental.

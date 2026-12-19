@@ -1,10 +1,13 @@
 //! Application delegate: owns the platform adapters and wires user actions to `core`.
 
+mod native;
+
 use crate::core::bar::{Action, Bar, Blocked, Divider, Visibility};
 use crate::core::config::{Config, SavedItem, Section};
 use crate::core::l10n::{Lang, Text};
 use crate::core::layout::{self, Dividers, MenuBarItem, unique_item};
 use crate::core::login::LoginRequest;
+use crate::core::native_visibility::Change;
 use crate::core::permissions::Permission;
 use crate::core::shortcut::{self, Modifiers};
 use crate::platform::hotkey::Hotkey;
@@ -64,6 +67,12 @@ pub struct Ivars {
     secondary_timer: RefCell<Timer>,
     layout_note: Cell<Option<Text>>,
     warnings: RefCell<Vec<Text>>,
+    /// macOS 27 allow-list restriction (private API, see `platform::native_visibility`).
+    native: RefCell<Option<native::NativeController>>,
+    /// Native hiding failed in this session, or the last session ended while holding.
+    native_blocked: Cell<bool>,
+    /// Watches Accessibility while a restriction is held.
+    native_timer: RefCell<Timer>,
 }
 
 define_class!(
@@ -98,6 +107,9 @@ define_class!(
                 tracing::warn!(?warning, "config");
             }
             *self.ivars().config.borrow_mut() = loaded.config;
+            // Needs the loaded config (hide on launch, native option).
+            let startup = self.start_native();
+            crate::platform::signals::install();
             self.apply_auto_hide();
             let _ = self.ivars().config_path.set(config_path);
 
@@ -117,7 +129,7 @@ define_class!(
                 if MainThreadMarker::new().is_some()
                     && let Some(delegate) = delegate.load()
                 {
-                    delegate.revalidate_geometry();
+                    delegate.revalidate_geometry(Change::Space);
                 }
             });
             // SAFETY: The center copies the block and delivers it on the main queue.
@@ -139,15 +151,18 @@ define_class!(
                 Err(error) => tracing::warn!(error = %error, "shortcut manager"),
             }
             self.apply_shortcut();
-            self.schedule_startup_collapse();
+            if startup.hide_on_launch {
+                self.schedule_startup_collapse();
+            }
             tracing::info!("launched");
         }
         #[unsafe(method(applicationDidChangeScreenParameters:))]
         fn display_configuration_changed(&self, _notification: &NSNotification) {
-            self.revalidate_geometry();
+            self.revalidate_geometry(Change::Displays);
         }
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
+            self.release_native();
             if let Some(observer) = self.ivars().space_observer.get() {
                 let observer: &ProtocolObject<dyn NSObjectProtocol> = observer;
                 // SAFETY: This is the token returned by this workspace notification center.
@@ -359,6 +374,22 @@ define_class!(
         #[unsafe(method(secondaryRestore:))]
         fn secondary_restore(&self, _sender: Option<&AnyObject>) { self.restore_secondary(); }
 
+        /// Activation result from `platform::native_visibility`: the generation, negative on error.
+        #[unsafe(method(nativeActivated:))]
+        fn native_activated(&self, result: &NSNumber) {
+            self.on_native_result(result.as_i64());
+        }
+
+        #[unsafe(method(nativeTick:))]
+        fn native_tick(&self, _sender: Option<&AnyObject>) {
+            self.on_native_tick();
+        }
+
+        #[unsafe(method(settingsNativeHiding:))]
+        fn settings_native_hiding(&self, sender: &NSButton) {
+            self.set_native_hiding(preferences::is_on(sender));
+        }
+
         #[unsafe(method(advancedTick:))]
         fn advanced_tick(&self, _sender: Option<&AnyObject>) { self.poll_advanced(); }
 
@@ -395,6 +426,7 @@ fn settings_actions() -> SettingsActions {
         launch_at_login: sel!(settingsLaunchAtLogin:),
         always_hidden: sel!(settingsAlwaysHidden:),
         secondary_bar: sel!(settingsSecondaryBar:),
+        native_hiding: sel!(settingsNativeHiding:),
         open_accessibility: sel!(settingsOpenAccessibility:),
         open_screen_capture: sel!(settingsOpenScreenCapture:),
         refresh_layout: sel!(layoutRefresh:),
@@ -535,6 +567,9 @@ impl AppDelegate {
     /// Applies every normal visibility transition through the same geometry check.
     fn apply_bar_visibility(&self, status: &StatusBar, visibility: Visibility) -> bool {
         let mtm = self.mtm();
+        if let Some(applied) = self.apply_native_visibility(status, visibility) {
+            return applied;
+        }
         if visibility == Visibility::Collapsed {
             match status.collapse_length(mtm) {
                 Ok(length) => {
@@ -549,6 +584,7 @@ impl AppDelegate {
                 }
             }
         } else {
+            self.release_native();
             status.apply(mtm, None);
             self.refresh_dividers();
         }
@@ -557,6 +593,10 @@ impl AppDelegate {
 
     fn recover_geometry(&self, status: &StatusBar, reason: Blocked) {
         status.log_recovery(self.mtm(), reason);
+        self.release_native();
+        if reason == Blocked::NoSafeLength && self.native_needs_accessibility() {
+            self.set_warning(Text::WarningNativeNeedsAccessibility);
+        }
         self.ivars().bar.borrow_mut().recover_expanded();
         self.ivars().timer.borrow_mut().cancel();
         self.ivars().startup_collapse.set(false);
@@ -564,10 +604,13 @@ impl AppDelegate {
         let _ = status.apply_always_hidden(self.mtm(), false);
     }
 
-    fn revalidate_geometry(&self) {
+    fn revalidate_geometry(&self, change: Change) {
         let Some(status) = self.ivars().status_bar.get() else {
             return;
         };
+        if self.reapply_native(change) {
+            return;
+        }
         let visibility = self.ivars().bar.borrow().visibility();
         self.apply_bar_visibility(status, visibility);
     }
@@ -577,9 +620,11 @@ impl AppDelegate {
             return;
         };
         let mtm = self.mtm();
+        let native = self.native_mode_active();
         let collapsed = status.always_hidden_local_x(mtm).is_some_and(|x| {
             let bar = self.ivars().bar.borrow();
-            !self.ivars().startup_collapse.get()
+            !native
+                && !self.ivars().startup_collapse.get()
                 && bar.visibility() == Visibility::Expanded
                 && bar.always_hidden_divider(status.layout(mtm), x) == Divider::Collapsed
         });
@@ -1228,6 +1273,8 @@ impl AppDelegate {
             launch_at_login_note: login.note,
             always_hidden: config.advanced.always_hidden,
             secondary_bar: config.advanced.secondary_bar,
+            native_hiding: config.advanced.native_hiding,
+            native_status: self.native_status(),
             accessibility_missing: !permissions::granted().accessibility,
             screen_capture_missing: !permissions::granted().screen_capture,
         }

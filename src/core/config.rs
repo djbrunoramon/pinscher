@@ -88,6 +88,13 @@ impl Default for AutoHide {
 pub struct Advanced {
     pub secondary_bar: bool,
     pub always_hidden: bool,
+    /// On macOS 27, hide apps through the system's allow-list when Accessibility is granted.
+    /// Without it, or on other versions, the separator is used. Off until the user turns it on in
+    /// Settings: it uses a private interface and may hide the camera and microphone app name.
+    /// The key is new so that a value written by earlier test builds, which defaulted to on,
+    /// does not count as consent.
+    #[serde(rename = "native_hiding_opt_in")]
+    pub native_hiding: bool,
 }
 
 /// Where the user wants a menu bar item to live.
@@ -306,6 +313,7 @@ mod tests {
             advanced: Advanced {
                 secondary_bar: true,
                 always_hidden: true,
+                native_hiding: true,
             },
             items: vec![SavedItem {
                 owner: "com.example.app".into(),
@@ -348,6 +356,24 @@ mod tests {
         let loaded = load(&path);
         assert!(loaded.config.auto_hide.hide_on_launch);
         assert_eq!(loaded.config.auto_hide.delay_secs, 7);
+    }
+
+    #[test]
+    fn native_hiding_needs_an_explicit_opt_in() {
+        assert!(!Config::default().advanced.native_hiding);
+        let dir = TempDir::new().unwrap();
+        let path = config_in(&dir);
+        // Older configs, including those that had Accessibility on for other features.
+        write(&path, b"[advanced]\nalways_hidden = true\n");
+        let loaded = load(&path);
+        assert!(!loaded.config.advanced.native_hiding);
+        assert!(loaded.config.advanced.always_hidden);
+        // Test builds wrote the old key on by default, without the user asking.
+        write(&path, b"[advanced]\nnative_hiding = true\n");
+        assert!(!load(&path).config.advanced.native_hiding);
+        // Only the box in Settings writes this key.
+        write(&path, b"[advanced]\nnative_hiding_opt_in = true\n");
+        assert!(load(&path).config.advanced.native_hiding);
     }
 
     #[test]
