@@ -132,6 +132,9 @@ impl AppDelegate {
                     Refusal::VisibleAppOutsideApplications => {
                         self.set_warning(Text::WarningNativeAppOutsideApplications);
                     }
+                    Refusal::AmbiguousAppCopy => {
+                        self.set_warning(Text::WarningNativeAmbiguousAppCopy);
+                    }
                     _ => {}
                 }
                 self.recover_native_expanded();

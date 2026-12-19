@@ -96,6 +96,7 @@ pub enum Text {
     WarningNativeReleaseFailed,
     WarningNativeUnreadableApp,
     WarningNativeAppOutsideApplications,
+    WarningNativeAmbiguousAppCopy,
 }
 
 /// Returns the translation of `text` in `lang`.
@@ -217,6 +218,9 @@ fn en(text: Text) -> &'static str {
         }
         Text::WarningNativeAppOutsideApplications => {
             "An app that should stay visible runs outside the Applications folder, where macOS would hide it anyway, so nothing was hidden natively. Move it to Applications or left of the separator."
+        }
+        Text::WarningNativeAmbiguousAppCopy => {
+            "An app that should stay visible has more than one copy, or runs from a copy other than the one macOS knows, so nothing was hidden natively. Keep a single copy in Applications."
         }
     }
 }
@@ -343,6 +347,9 @@ fn pt_br(text: Text) -> &'static str {
         }
         Text::WarningNativeAppOutsideApplications => {
             "Um app que deveria ficar visível roda fora da pasta Aplicativos, onde o macOS o ocultaria mesmo assim, por isso nada foi ocultado no modo nativo. Mova-o para Aplicativos ou para a esquerda do separador."
+        }
+        Text::WarningNativeAmbiguousAppCopy => {
+            "Um app que deveria ficar visível tem mais de uma cópia, ou roda de uma cópia diferente da que o macOS conhece, por isso nada foi ocultado no modo nativo. Deixe uma única cópia em Aplicativos."
         }
     }
 }

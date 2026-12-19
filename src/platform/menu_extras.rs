@@ -8,6 +8,7 @@ use crate::platform::permissions;
 use objc2_app_kit::NSWorkspace;
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType, CGPoint, CGSize};
+use objc2_foundation::NSString;
 use std::ptr::NonNull;
 
 /// The Accessibility error code returned by a press operation.
@@ -70,11 +71,12 @@ pub fn app_items() -> Vec<AppRead> {
             continue;
         }
         let bundle = app.bundleIdentifier().map(|id| id.to_string());
-        let path = app
-            .bundleURL()
-            .and_then(|url| url.path())
-            .map(|path| path.to_string());
-        if let Some(read) = app_read(&Ax, &ax_app(owner_pid), bundle, path) {
+        let path = canonical(
+            app.bundleURL()
+                .and_then(|url| url.path())
+                .map(|p| p.to_string()),
+        );
+        if let Some(read) = app_read(&Ax, &ax_app(owner_pid), bundle, path, resolved_path) {
             apps.push(read);
         }
     }
@@ -115,6 +117,23 @@ pub fn press(owner_pid: i32, title: &str, x: f64) -> Result<(), PressError> {
     } else {
         Err(PressError { code })
     }
+}
+
+/// Where macOS resolves `bundle` to, with symlinks resolved.
+fn resolved_path(bundle: &str) -> Option<String> {
+    let path = NSWorkspace::sharedWorkspace()
+        .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle))?
+        .path()?;
+    canonical(Some(path.to_string()))
+}
+
+/// `path` with symlinks and `.`/`..` resolved, or `None` when it does not exist.
+fn canonical(path: Option<String>) -> Option<String> {
+    std::fs::canonicalize(path?)
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()
 }
 
 fn children(pid: i32) -> Result<Vec<CFRetained<AXUIElement>>, AXError> {
@@ -220,14 +239,22 @@ fn app_read<S: ExtrasSource>(
     app: &S::Element,
     bundle: Option<String>,
     path: Option<String>,
+    resolve: impl Fn(&str) -> Option<String>,
 ) -> Option<AppRead> {
     let children = match extras_children(source, app) {
+        Err(ExtrasError::Absent(_)) => return None,
+        read => read,
+    };
+    // Only apps with items pay for asking macOS where their bundle id resolves.
+    let resolved = bundle.as_deref().and_then(resolve);
+    let children = match children {
         Ok(children) => children,
         Err(ExtrasError::Absent(_)) => return None,
         Err(ExtrasError::Failed(_)) => {
             return Some(AppRead {
                 bundle,
                 path,
+                resolved,
                 frames: Vec::new(),
                 complete: false,
             });
@@ -240,6 +267,7 @@ fn app_read<S: ExtrasSource>(
     Some(AppRead {
         bundle,
         path,
+        resolved,
         complete: frames.iter().all(Option::is_some),
         frames: frames.into_iter().flatten().collect(),
     })
@@ -376,6 +404,7 @@ mod tests {
                     &Element::App(index),
                     Some(format!("com.example.app{index}")),
                     None,
+                    |_| None,
                 )
             })
             .collect()
@@ -439,5 +468,77 @@ mod tests {
         let read = reads(&source)[0].clone().unwrap();
         assert!(!read.complete);
         assert_eq!(read.frames, vec![item()]);
+    }
+
+    #[test]
+    fn the_resolved_bundle_path_is_asked_only_for_apps_with_extras() {
+        let source = FakeAx {
+            apps: vec![
+                (Ok(()), Ok(vec![Some(item())])),
+                (Err(AXError::NoValue), Ok(Vec::new())),
+            ],
+        };
+        let asked = std::cell::Cell::new(0);
+        let resolve = |bundle: &str| {
+            asked.set(asked.get() + 1);
+            Some(format!("/Applications/{bundle}.app"))
+        };
+        let read = app_read(
+            &source,
+            &Element::App(0),
+            Some("com.example.a".into()),
+            None,
+            resolve,
+        );
+        assert_eq!(
+            read.unwrap().resolved.as_deref(),
+            Some("/Applications/com.example.a.app")
+        );
+        assert_eq!(
+            app_read(
+                &source,
+                &Element::App(1),
+                Some("com.example.b".into()),
+                None,
+                resolve
+            ),
+            None
+        );
+        assert_eq!(asked.get(), 1);
+    }
+
+    #[test]
+    fn paths_are_compared_with_symlinks_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("Real").join("Tool.app");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("Tool.app");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let canonical_real = canonical(Some(real.to_string_lossy().into_owned()));
+        assert!(canonical_real.is_some());
+        assert_eq!(
+            canonical(Some(link.to_string_lossy().into_owned())),
+            canonical_real
+        );
+        let dotted = dir
+            .path()
+            .join("Real")
+            .join("..")
+            .join("Real")
+            .join("Tool.app");
+        assert_eq!(
+            canonical(Some(dotted.to_string_lossy().into_owned())),
+            canonical_real
+        );
+        assert_eq!(
+            canonical(Some(
+                dir.path()
+                    .join("missing.app")
+                    .to_string_lossy()
+                    .into_owned()
+            )),
+            None
+        );
+        assert_eq!(canonical(None), None);
     }
 }

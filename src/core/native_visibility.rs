@@ -12,6 +12,7 @@
 
 use crate::core::layout::Rect;
 use std::ops::Range;
+use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 /// The only macOS major version where the restriction has been checked.
@@ -108,8 +109,11 @@ pub fn types_match(observed: &[&str], expected: &[&str]) -> bool {
 pub struct AppRead {
     /// The app's bundle identifier, or `None` when it has none.
     pub bundle: Option<String>,
-    /// Where the app's bundle is on disk. Only checked against `/Applications`; never logged.
+    /// Where the running copy's bundle is on disk, with symlinks resolved. Never logged.
     pub path: Option<String>,
+    /// Where macOS resolves the app's bundle id to, with symlinks resolved, or `None` when it
+    /// resolves to nothing. Never logged.
+    pub resolved: Option<String>,
     /// Item frames in Accessibility's global coordinates (origin top-left).
     pub frames: Vec<Rect>,
     /// False when the app or one of its items did not answer, so some sides are unknown.
@@ -151,6 +155,9 @@ pub enum Refusal {
     /// An app that must stay visible runs outside `/Applications`, where macOS hides allowed
     /// apps anyway.
     VisibleAppOutsideApplications,
+    /// An app that must stay visible has another running copy, or is not the copy macOS
+    /// resolves for its bundle id, so macOS could match the wrong one.
+    AmbiguousAppCopy,
     /// Pinscher's own bundle id is unusable; its icon could disappear.
     InvalidOwnBundle,
     /// No other app's item was read, so the read probably failed.
@@ -252,8 +259,8 @@ pub fn allow_list(
         } else {
             continue;
         };
-        if !is_system(keep) && !app.path.as_deref().is_some_and(keeps_allowed_apps) {
-            return Err(Refusal::VisibleAppOutsideApplications);
+        if !is_system(keep) {
+            check_copy(app, keep, apps)?;
         }
         bundles.push(keep.to_owned());
     }
@@ -265,10 +272,43 @@ pub fn allow_list(
     })
 }
 
+/// A third-party app that must stay visible has to be the only running copy of its bundle id,
+/// sit where macOS keeps allowed apps visible, and be the copy macOS resolves for that bundle id.
+/// Paths arrive with symlinks already resolved.
+fn check_copy(app: &AppRead, bundle: &str, apps: &[AppRead]) -> Result<(), Refusal> {
+    let path = app.path.as_deref();
+    if !path.is_some_and(keeps_allowed_apps) {
+        return Err(Refusal::VisibleAppOutsideApplications);
+    }
+    let another_copy = apps.iter().any(|other| {
+        usable(other.bundle.as_deref()) == Some(bundle) && !same_path(other.path.as_deref(), path)
+    });
+    if another_copy || !same_path(app.resolved.as_deref(), path) {
+        return Err(Refusal::AmbiguousAppCopy);
+    }
+    Ok(())
+}
+
 /// Whether macOS keeps an allowed app at `path` visible: inside `/Applications` (measured) or
 /// macOS's own `/System` (Apple's agents).
 fn keeps_allowed_apps(path: &str) -> bool {
-    (path.starts_with("/Applications/") || path.starts_with("/System/")) && !path.contains("/../")
+    is_inside(path, "/Applications") || is_inside(path, "/System")
+}
+
+/// Whether `path` is absolute, strictly inside the folder `root` (compared by path component, so
+/// `/ApplicationsX` is not inside `/Applications`) and free of `..`.
+fn is_inside(path: &str, root: &str) -> bool {
+    let path = Path::new(path);
+    path.starts_with(root)
+        && path != Path::new(root)
+        && path
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+}
+
+/// Whether both paths name the same bundle, ignoring a trailing slash. Unknown never matches.
+fn same_path(a: Option<&str>, b: Option<&str>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if Path::new(a) == Path::new(b))
 }
 
 /// Number of apps with icons on both sides. macOS hides an app's icons together, so these stay
@@ -343,14 +383,10 @@ pub fn can_reapply(change: Change, held: &Geometry, now: Option<&Geometry>) -> b
 /// bundle id elsewhere could make macOS match the wrong one, so that is refused too.
 #[must_use]
 pub fn is_in_applications(bundle_path: &str, resolved_path: Option<&str>) -> bool {
-    let is_app = std::path::Path::new(bundle_path)
+    let is_app = Path::new(bundle_path)
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("app"));
-    let trim = |path: &str| path.trim_end_matches('/').to_owned();
-    is_app
-        && bundle_path.starts_with("/Applications/")
-        && !bundle_path.contains("/../")
-        && resolved_path.is_some_and(|resolved| trim(resolved) == trim(bundle_path))
+    is_app && is_inside(bundle_path, "/Applications") && same_path(resolved_path, Some(bundle_path))
 }
 
 /// What to do at launch, given whether the previous session ended while holding a restriction.
@@ -745,6 +781,7 @@ mod tests {
         AppRead {
             bundle: Some(bundle.to_owned()),
             path: Some(format!("/Applications/{bundle}.app")),
+            resolved: Some(format!("/Applications/{bundle}.app")),
             frames: vec![frame(x, y)],
             complete: true,
         }
@@ -754,6 +791,7 @@ mod tests {
         AppRead {
             bundle: bundle.map(str::to_owned),
             path: bundle.map(|bundle| format!("/Applications/{bundle}.app")),
+            resolved: bundle.map(|bundle| format!("/Applications/{bundle}.app")),
             frames,
             complete: false,
         }
@@ -933,6 +971,7 @@ mod tests {
         let none = AppRead {
             bundle: Some("com.example.none".to_owned()),
             path: None,
+            resolved: None,
             frames: vec![],
             complete: true,
         };
@@ -951,10 +990,17 @@ mod tests {
             Some("/Users/someone/Applications/Tool.app"),
             Some("/tmp/Tool.app"),
             Some("/Applications/../tmp/Tool.app"),
+            Some("/Applications/./../tmp/Tool.app"),
+            Some("/ApplicationsX/Tool.app"),
+            Some("/Applications.evil/Tool.app"),
+            Some("/Systemic/Tool.app"),
+            Some("Applications/Tool.app"),
+            Some("/Applications"),
             None,
         ] {
             let mut tool = item("com.example.tool", 900.0);
             tool.path = path.map(str::to_owned);
+            tool.resolved = tool.path.clone();
             assert_eq!(
                 allow_list(&[tool.clone()], Some(&geo(500.0)), OWN),
                 Err(Refusal::VisibleAppOutsideApplications),
@@ -967,6 +1013,60 @@ mod tests {
                 Err(Refusal::VisibleAppOutsideApplications)
             );
         }
+    }
+
+    #[test]
+    fn two_running_copies_of_a_visible_app_refuse() {
+        let tool = item("com.example.tool", 900.0);
+        let mut copy = item("com.example.tool", 100.0);
+        copy.path = Some("/Applications/Old/Tool.app".to_owned());
+        assert_eq!(
+            allow_list(&[tool.clone(), copy], Some(&geo(500.0)), OWN),
+            Err(Refusal::AmbiguousAppCopy)
+        );
+        // The same copy seen twice is not ambiguous.
+        let hold = allow_list(&[tool.clone(), tool], Some(&geo(500.0)), OWN).unwrap();
+        assert_eq!(hold.bundles, ["com.example.tool", OWN]);
+    }
+
+    #[test]
+    fn a_copy_that_macos_does_not_resolve_for_its_bundle_refuses() {
+        for resolved in [
+            Some("/Applications/Other/Tool.app"),
+            Some("/Users/someone/Applications/com.example.tool.app"),
+            None,
+        ] {
+            let mut tool = item("com.example.tool", 900.0);
+            tool.resolved = resolved.map(str::to_owned);
+            assert_eq!(
+                allow_list(&[tool], Some(&geo(500.0)), OWN),
+                Err(Refusal::AmbiguousAppCopy),
+                "{resolved:?}"
+            );
+        }
+        // A trailing slash is the same copy.
+        let mut tool = item("com.example.tool", 900.0);
+        tool.resolved = Some("/Applications/com.example.tool.app/".to_owned());
+        assert!(allow_list(&[tool], Some(&geo(500.0)), OWN).is_ok());
+    }
+
+    #[test]
+    fn a_symlink_in_applications_resolved_elsewhere_refuses() {
+        // The platform resolves symlinks: a link in /Applications to a copy elsewhere reaches
+        // core as the target path.
+        let mut tool = item("com.example.tool", 900.0);
+        tool.path = Some("/Users/someone/Tools/Tool.app".to_owned());
+        tool.resolved = Some("/Users/someone/Tools/Tool.app".to_owned());
+        assert_eq!(
+            allow_list(&[tool.clone()], Some(&geo(500.0)), OWN),
+            Err(Refusal::VisibleAppOutsideApplications)
+        );
+        // Running copy resolved through the link, system copy not (or the other way round).
+        tool.path = Some("/Applications/com.example.tool.app".to_owned());
+        assert_eq!(
+            allow_list(&[tool], Some(&geo(500.0)), OWN),
+            Err(Refusal::AmbiguousAppCopy)
+        );
     }
 
     #[test]
@@ -983,6 +1083,7 @@ mod tests {
     fn visible_apps_in_applications_or_from_macos_are_fine() {
         let mut nested = item("com.example.helper", 900.0);
         nested.path = Some("/Applications/Tool.app/Contents/Library/Helper.app".to_owned());
+        nested.resolved.clone_from(&nested.path);
         let mut apple = item("com.apple.TextInputMenuAgent", 900.0);
         apple.path = Some("/System/Library/CoreServices/TextInputMenuAgent.app".to_owned());
         let hold = allow_list(&[nested, apple], Some(&geo(500.0)), OWN).unwrap();
@@ -1059,6 +1160,7 @@ mod tests {
         let items = [AppRead {
             bundle: None,
             path: None,
+            resolved: None,
             frames: vec![frame(900.0, 2.0)],
             complete: true,
         }];
@@ -1088,6 +1190,7 @@ mod tests {
         let items = [AppRead {
             bundle: None,
             path: None,
+            resolved: None,
             frames: vec![frame(100.0, 2.0)],
             complete: true,
         }];
