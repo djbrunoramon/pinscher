@@ -188,17 +188,18 @@ pub fn os_major() -> u32 {
     u32::try_from(version.majorVersion).unwrap_or_default()
 }
 
-/// Whether this app runs from an Applications folder.
+/// Whether this app runs from `/Applications` and is the copy macOS resolves for its bundle id.
 #[must_use]
 pub fn in_applications() -> bool {
-    let path = objc2_foundation::NSBundle::mainBundle()
-        .bundlePath()
-        .to_string();
-    let home = std::env::home_dir();
-    crate::core::native_visibility::is_in_applications(
-        &path,
-        home.as_deref().and_then(std::path::Path::to_str),
-    )
+    let bundle = objc2_foundation::NSBundle::mainBundle();
+    let path = bundle.bundlePath().to_string();
+    let resolved = bundle.bundleIdentifier().and_then(|id| {
+        objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .URLForApplicationWithBundleIdentifier(&id)
+            .and_then(|url| url.path())
+            .map(|path| path.to_string())
+    });
+    crate::core::native_visibility::is_in_applications(&path, resolved.as_deref())
 }
 
 /// Pinscher's own bundle id, or the constant when running unbundled.

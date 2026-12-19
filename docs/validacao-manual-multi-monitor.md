@@ -36,7 +36,7 @@ Esta seção é o roteiro do dono para a [ocultação nativa](risco-api-privada.
 
 ### Preparação
 
-1. Gere o app com `./scripts/bundle.sh` e copie `dist/Pinscher.app` para `/Applications` (ou `~/Applications`). Fora de uma pasta Applications, o modo nativo fica desligado de propósito.
+1. Gere o app com `./scripts/bundle.sh` e substitua `/Applications/Pinscher.app` por `dist/Pinscher.app` (guarde a cópia anterior para o rollback). Não deixe outra cópia com o mesmo bundle id em outro lugar. Fora de `/Applications`, ou com outra cópia preferida pelo macOS, o modo nativo fica desligado de propósito: medido neste Mac, o macOS oculta até o próprio ícone de apps permitidos fora de `/Applications`.
 2. Encerre qualquer outra cópia do Pinscher. Abra o novo app.
 3. Em Ajustes › Avançado, confira que "Ocultar apps de forma nativa no macOS 27" está marcado. Se a nota pedir Acessibilidade, use "Abrir Ajustes do Sistema" e conceda a permissão ao Pinscher. Volte aos Ajustes: a nota deve dizer "A ocultação nativa está ativa."
 4. No modo expandido, com ⌘ arrastado, deixe à direita do separador ao menos um app de terceiro que deve ficar visível, à esquerda ao menos dois que devem sumir e, se possível, um app com dois ícones dos dois lados.

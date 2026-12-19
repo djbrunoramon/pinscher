@@ -33,8 +33,8 @@ pub struct Environment {
     pub engine_available: bool,
     /// Accessibility is granted; it is needed to read which side of the separator each app is on.
     pub accessibility: bool,
-    /// Pinscher runs from an Applications folder. macOS only matches allowed apps it knows by
-    /// bundle id; elsewhere it would hide Pinscher's own icon and leave no way back.
+    /// Pinscher runs from `/Applications` and is the copy macOS resolves for its bundle id.
+    /// Elsewhere macOS hides even allowed apps, Pinscher's own icon included (measured).
     pub in_applications: bool,
     /// Native hiding failed earlier in this session, or the last session ended while holding.
     pub blocked: bool,
@@ -195,19 +195,22 @@ pub fn split_apps(items: &[AppItem], boundary_x: f64) -> usize {
     left.iter().filter(|bundle| right.contains(bundle)).count()
 }
 
-/// Whether an app bundle at `bundle_path` sits in `/Applications` or `~/Applications`, the
-/// folders where macOS matches allowed apps by bundle id.
+/// Whether native hiding can keep Pinscher's own icon: the bundle at `bundle_path` must sit in
+/// `/Applications` and be the copy macOS resolves for its bundle id (`resolved_path`).
+///
+/// Measured on macOS 27.0.1: an allowed app run from `/tmp` or `~/Applications` was hidden
+/// anyway, while the same app in `/Applications` stayed visible. A second copy with the same
+/// bundle id elsewhere could make macOS match the wrong one, so that is refused too.
 #[must_use]
-pub fn is_in_applications(bundle_path: &str, home: Option<&str>) -> bool {
+pub fn is_in_applications(bundle_path: &str, resolved_path: Option<&str>) -> bool {
     let is_app = std::path::Path::new(bundle_path)
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("app"));
-    if !is_app || bundle_path.contains("/../") {
-        return false;
-    }
-    let user = home.map(|home| format!("{}/Applications/", home.trim_end_matches('/')));
-    bundle_path.starts_with("/Applications/")
-        || user.is_some_and(|user| bundle_path.starts_with(&user))
+    let trim = |path: &str| path.trim_end_matches('/').to_owned();
+    is_app
+        && bundle_path.starts_with("/Applications/")
+        && !bundle_path.contains("/../")
+        && resolved_path.is_some_and(|resolved| trim(resolved) == trim(bundle_path))
 }
 
 /// What to do at launch, given whether the previous session ended while holding a restriction.
@@ -689,32 +692,32 @@ mod tests {
     }
 
     #[test]
-    fn only_bundles_in_an_applications_folder_qualify() {
-        let home = Some("/Users/someone");
-        assert!(is_in_applications("/Applications/Pinscher.app", home));
-        assert!(is_in_applications(
-            "/Applications/Utilities/Pinscher.app",
-            home
-        ));
-        assert!(is_in_applications(
-            "/Users/someone/Applications/Pinscher.app",
-            Some("/Users/someone/")
-        ));
-        assert!(!is_in_applications(
-            "/Users/someone/Downloads/Pinscher.app",
-            home
-        ));
-        assert!(!is_in_applications(
-            "/Users/other/Applications/Pinscher.app",
-            home
-        ));
+    fn only_the_resolved_copy_in_applications_qualifies() {
+        let app = "/Applications/Pinscher.app";
+        assert!(is_in_applications(app, Some(app)));
+        assert!(is_in_applications(app, Some("/Applications/Pinscher.app/")));
+        let nested = "/Applications/Utilities/Pinscher.app";
+        assert!(is_in_applications(nested, Some(nested)));
+        // Measured: ~/Applications and other folders hide even allowed apps.
+        let home = "/Users/someone/Applications/Pinscher.app";
+        assert!(!is_in_applications(home, Some(home)));
+        let downloads = "/Users/someone/Downloads/Pinscher.app";
+        assert!(!is_in_applications(downloads, Some(downloads)));
+        // macOS resolves the bundle id to another copy.
+        assert!(!is_in_applications(app, Some(home)));
+        assert!(!is_in_applications(app, None));
         assert!(!is_in_applications(
             "/Applications/../tmp/Pinscher.app",
-            home
+            Some("/Applications/../tmp/Pinscher.app")
         ));
-        assert!(!is_in_applications("/repo/target/debug", home));
-        assert!(is_in_applications("/Applications/Pinscher.app", None));
-        assert!(!is_in_applications("/ApplicationsX/Pinscher.app", home));
+        assert!(!is_in_applications(
+            "/repo/target/debug",
+            Some("/repo/target/debug")
+        ));
+        assert!(!is_in_applications(
+            "/ApplicationsX/Pinscher.app",
+            Some("/ApplicationsX/Pinscher.app")
+        ));
     }
 
     #[test]

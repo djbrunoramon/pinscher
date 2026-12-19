@@ -183,7 +183,7 @@ fn en(text: Text) -> &'static str {
             "This macOS build does not offer native hiding. The separator is used."
         }
         Text::NativeStatusOutsideApplications => {
-            "Move Pinscher to an Applications folder to hide natively. The separator is used until then."
+            "Native hiding needs Pinscher in the Applications folder, with no other copy installed. The separator is used until then."
         }
         Text::NativeStatusBlocked => {
             "Native hiding stopped after a failure and stays off until Pinscher restarts. The separator is used."
@@ -300,7 +300,7 @@ fn pt_br(text: Text) -> &'static str {
             "Esta versão do macOS não oferece a ocultação nativa. O separador é usado."
         }
         Text::NativeStatusOutsideApplications => {
-            "Mova o Pinscher para uma pasta Aplicativos para ocultar de forma nativa. Até lá, o separador é usado."
+            "A ocultação nativa precisa do Pinscher na pasta Aplicativos, sem outra cópia instalada. Até lá, o separador é usado."
         }
         Text::NativeStatusBlocked => {
             "A ocultação nativa parou após uma falha e fica desligada até o Pinscher reabrir. O separador é usado."
