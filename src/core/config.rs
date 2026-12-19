@@ -83,11 +83,24 @@ impl Default for AutoHide {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Advanced {
     pub secondary_bar: bool,
     pub always_hidden: bool,
+    /// On macOS 27, hide apps through the system's allow-list when Accessibility is granted.
+    /// Without it, or on other versions, the separator is used.
+    pub native_hiding: bool,
+}
+
+impl Default for Advanced {
+    fn default() -> Self {
+        Self {
+            secondary_bar: false,
+            always_hidden: false,
+            native_hiding: true,
+        }
+    }
 }
 
 /// Where the user wants a menu bar item to live.
@@ -306,6 +319,7 @@ mod tests {
             advanced: Advanced {
                 secondary_bar: true,
                 always_hidden: true,
+                native_hiding: false,
             },
             items: vec![SavedItem {
                 owner: "com.example.app".into(),
@@ -348,6 +362,17 @@ mod tests {
         let loaded = load(&path);
         assert!(loaded.config.auto_hide.hide_on_launch);
         assert_eq!(loaded.config.auto_hide.delay_secs, 7);
+    }
+
+    #[test]
+    fn configs_saved_before_native_hiding_existed_turn_it_on() {
+        let dir = TempDir::new().unwrap();
+        let path = config_in(&dir);
+        write(&path, b"[advanced]\nalways_hidden = true\n");
+        let loaded = load(&path);
+        assert!(loaded.config.advanced.native_hiding);
+        assert!(loaded.config.advanced.always_hidden);
+        assert!(!loaded.config.advanced.secondary_bar);
     }
 
     #[test]

@@ -7,5 +7,6 @@ pub mod drag;
 pub mod l10n;
 pub mod layout;
 pub mod login;
+pub mod native_visibility;
 pub mod permissions;
 pub mod shortcut;

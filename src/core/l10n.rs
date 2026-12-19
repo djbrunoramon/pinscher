@@ -80,6 +80,19 @@ pub enum Text {
     SettingsSecondaryBar,
     SettingsAccessibilityMissing,
     SettingsOpenSystemSettings,
+    SettingsNativeHiding,
+    SettingsNativeExplanation,
+    NativeStatusActive,
+    NativeStatusUnsupportedOs,
+    NativeStatusEngineUnavailable,
+    NativeStatusOutsideApplications,
+    NativeStatusBlocked,
+    NativeStatusAccessibilityMissing,
+    WarningNativeFailed,
+    WarningNativeUnnamedItem,
+    WarningNativeSplitApps,
+    WarningNativeAccessibilityRevoked,
+    WarningNativeNeedsAccessibility,
 }
 
 /// Returns the translation of `text` in `lang`.
@@ -91,6 +104,7 @@ pub fn text(lang: Lang, text: Text) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "one arm per text")]
 fn en(text: Text) -> &'static str {
     match text {
         Text::SettingsLayout => "Layout",
@@ -159,9 +173,43 @@ fn en(text: Text) -> &'static str {
             "Pinscher needs Accessibility permission for this feature."
         }
         Text::SettingsOpenSystemSettings => "Open System Settings",
+        Text::SettingsNativeHiding => "Hide apps natively on macOS 27 (every display)",
+        Text::SettingsNativeExplanation => {
+            "macOS removes the apps left of the separator from every menu bar, whatever the display width. This uses a private macOS interface (the approach of the open-source Hidden Bar, not a documented Apple API) and Accessibility to read which apps are on each side. Hiding is per app: all icons of an app hide or show together. While icons are hidden, clicking the clock may not open Notification Center, and the name of the app using the camera or microphone may not show (the colored dot stays). If anything fails, every icon is shown and the separator is used."
+        }
+        Text::NativeStatusActive => "Native hiding is on.",
+        Text::NativeStatusUnsupportedOs => "Native hiding needs macOS 27. The separator is used.",
+        Text::NativeStatusEngineUnavailable => {
+            "This macOS build does not offer native hiding. The separator is used."
+        }
+        Text::NativeStatusOutsideApplications => {
+            "Move Pinscher to an Applications folder to hide natively. The separator is used until then."
+        }
+        Text::NativeStatusBlocked => {
+            "Native hiding stopped after a failure and stays off until Pinscher restarts. The separator is used."
+        }
+        Text::NativeStatusAccessibilityMissing => {
+            "Allow Accessibility to hide natively. The separator is used until then."
+        }
+        Text::WarningNativeFailed => {
+            "Native hiding failed, so every icon is shown. The separator is used until Pinscher restarts."
+        }
+        Text::WarningNativeUnnamedItem => {
+            "An icon right of the separator cannot be kept visible natively. Move it left of the separator, or turn off native hiding in Settings."
+        }
+        Text::WarningNativeSplitApps => {
+            "Some apps have icons on both sides. macOS hides an app's icons together, so they stay visible."
+        }
+        Text::WarningNativeAccessibilityRevoked => {
+            "Accessibility was turned off, so every icon is shown."
+        }
+        Text::WarningNativeNeedsAccessibility => {
+            "To hide icons on every display, allow Accessibility in Settings."
+        }
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "one arm per text")]
 fn pt_br(text: Text) -> &'static str {
     match text {
         Text::SettingsLayout => "Layout",
@@ -240,6 +288,41 @@ fn pt_br(text: Text) -> &'static str {
             "O Pinscher precisa da permissão de Acessibilidade para este recurso."
         }
         Text::SettingsOpenSystemSettings => "Abrir Ajustes do Sistema",
+        Text::SettingsNativeHiding => "Ocultar apps de forma nativa no macOS 27 (todas as telas)",
+        Text::SettingsNativeExplanation => {
+            "O macOS retira de todas as barras de menus os apps à esquerda do separador, seja qual for a largura da tela. Isso usa uma interface privada do macOS (a técnica do Hidden Bar, projeto aberto, e não uma API documentada pela Apple) e a Acessibilidade para ler em que lado fica cada app. A ocultação é por app: todos os ícones de um app são ocultados ou mostrados juntos. Com ícones ocultos, o clique no relógio pode não abrir a Central de Notificações, e o nome do app que usa câmera ou microfone pode não aparecer (o ponto colorido continua). Se algo falhar, todos os ícones aparecem e o separador é usado."
+        }
+        Text::NativeStatusActive => "A ocultação nativa está ativa.",
+        Text::NativeStatusUnsupportedOs => {
+            "A ocultação nativa precisa do macOS 27. O separador é usado."
+        }
+        Text::NativeStatusEngineUnavailable => {
+            "Esta versão do macOS não oferece a ocultação nativa. O separador é usado."
+        }
+        Text::NativeStatusOutsideApplications => {
+            "Mova o Pinscher para uma pasta Aplicativos para ocultar de forma nativa. Até lá, o separador é usado."
+        }
+        Text::NativeStatusBlocked => {
+            "A ocultação nativa parou após uma falha e fica desligada até o Pinscher reabrir. O separador é usado."
+        }
+        Text::NativeStatusAccessibilityMissing => {
+            "Permita a Acessibilidade para ocultar de forma nativa. Até lá, o separador é usado."
+        }
+        Text::WarningNativeFailed => {
+            "A ocultação nativa falhou, por isso todos os ícones aparecem. O separador é usado até o Pinscher reabrir."
+        }
+        Text::WarningNativeUnnamedItem => {
+            "Um ícone à direita do separador não pode ficar visível no modo nativo. Mova-o para a esquerda do separador ou desligue a ocultação nativa nos Ajustes."
+        }
+        Text::WarningNativeSplitApps => {
+            "Alguns apps têm ícones dos dois lados. O macOS oculta os ícones de um app juntos, por isso eles continuam visíveis."
+        }
+        Text::WarningNativeAccessibilityRevoked => {
+            "A Acessibilidade foi desligada, por isso todos os ícones aparecem."
+        }
+        Text::WarningNativeNeedsAccessibility => {
+            "Para ocultar ícones em todas as telas, permita a Acessibilidade nos Ajustes."
+        }
     }
 }
 

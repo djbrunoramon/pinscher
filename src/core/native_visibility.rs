@@ -1,0 +1,908 @@
+//! Native hiding on macOS 27: when to use it, which apps stay visible, and how a held
+//! restriction is tracked so that any failure ends with every icon shown again.
+//!
+//! macOS 27 can restrict the menu bar to an allow-list of apps. The system then removes every
+//! other app's icons from every menu bar at once, so the result does not depend on the width of
+//! each display. The restriction comes from a private framework; the platform adapter that talks
+//! to it implements [`VisibilityEngine`]. This technique was found in the open-source Hidden Bar
+//! (MIT). It is not known to be what Bartender uses.
+//!
+//! Everything here fails open: an unknown position, an app that cannot be named, a missing
+//! permission or an engine error lead to releasing the restriction and showing every icon.
+
+use std::ops::Range;
+
+/// The only macOS major version where the restriction has been checked.
+pub const NATIVE_OS_MAJOR: u32 = 27;
+/// System item identifiers that are always allowed. Identifiers a Mac lacks are ignored by macOS.
+pub const SYSTEM_ITEMS: Range<i64> = 0..64;
+/// Bundle prefix of Apple's own processes. Their icons are never hidden (clock, Control Center,
+/// input menus and the like), because hiding them can break other system UI.
+const SYSTEM_BUNDLE_PREFIX: &str = "com.apple.";
+/// Longest bundle identifier accepted into the allow-list.
+const MAX_BUNDLE_LEN: usize = 255;
+
+/// What decides whether native hiding can run right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct Environment {
+    pub os_major: u32,
+    /// The user's setting.
+    pub enabled: bool,
+    /// The private classes and selectors are present.
+    pub engine_available: bool,
+    /// Accessibility is granted; it is needed to read which side of the separator each app is on.
+    pub accessibility: bool,
+    /// Pinscher runs from an Applications folder. macOS only matches allowed apps it knows by
+    /// bundle id; elsewhere it would hide Pinscher's own icon and leave no way back.
+    pub in_applications: bool,
+    /// Native hiding failed earlier in this session, or the last session ended while holding.
+    pub blocked: bool,
+}
+
+/// Why the separator is used instead of native hiding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fallback {
+    Disabled,
+    UnsupportedOs,
+    EngineUnavailable,
+    OutsideApplications,
+    Blocked,
+    AccessibilityMissing,
+}
+
+/// Which hiding mechanism to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Native,
+    Separator(Fallback),
+}
+
+/// Picks the hiding mechanism. Every check must pass for native hiding.
+#[must_use]
+pub fn mode(env: Environment) -> Mode {
+    let fallback = if !env.enabled {
+        Fallback::Disabled
+    } else if env.os_major != NATIVE_OS_MAJOR {
+        Fallback::UnsupportedOs
+    } else if !env.engine_available {
+        Fallback::EngineUnavailable
+    } else if !env.in_applications {
+        Fallback::OutsideApplications
+    } else if env.blocked {
+        Fallback::Blocked
+    } else if !env.accessibility {
+        Fallback::AccessibilityMissing
+    } else {
+        return Mode::Native;
+    };
+    Mode::Separator(fallback)
+}
+
+/// A status item of another app, read through Accessibility while nothing is hidden.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppItem {
+    /// Owner's bundle identifier, or `None` when the owner has none.
+    pub bundle: Option<String>,
+    /// Left edge in global points, comparable with the separator's position.
+    pub x: f64,
+}
+
+/// What the restriction allows: system items and app bundle identifiers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hold {
+    pub system_items: Vec<i64>,
+    /// Sorted and without duplicates, so equal choices compare equal.
+    pub bundles: Vec<String>,
+}
+
+/// Why no allow-list could be built. The caller shows every icon instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The separator position is unknown or not finite.
+    InvalidBoundary,
+    /// An item position is not finite.
+    InvalidPosition,
+    /// An item on the visible side has no usable bundle id, so it cannot be kept visible.
+    UnnamedVisibleItem,
+    /// Pinscher's own bundle id is unusable; its icon could disappear.
+    InvalidOwnBundle,
+    /// No other app's item was read, so the read probably failed.
+    NoItems,
+}
+
+/// Whether `bundle` belongs to macOS itself.
+#[must_use]
+pub fn is_system(bundle: &str) -> bool {
+    bundle.starts_with(SYSTEM_BUNDLE_PREFIX)
+}
+
+fn usable(bundle: Option<&str>) -> Option<&str> {
+    bundle.filter(|bundle| {
+        !bundle.is_empty()
+            && bundle.len() <= MAX_BUNDLE_LEN
+            && !bundle.chars().any(char::is_control)
+    })
+}
+
+/// Builds the allow-list: every app with at least one item right of `boundary_x` stays visible
+/// (the most visible side wins), and so do macOS's own items, Pinscher itself and every app in
+/// `unread` (apps that did not answer Accessibility, whose side is unknown).
+///
+/// # Errors
+/// Returns a [`Refusal`] when a position is unknown, nothing was read or a visible item cannot be
+/// named.
+pub fn allow_list(
+    items: &[AppItem],
+    boundary_x: f64,
+    own_bundle: &str,
+    unread: &[String],
+) -> Result<Hold, Refusal> {
+    if !boundary_x.is_finite() {
+        return Err(Refusal::InvalidBoundary);
+    }
+    let own = usable(Some(own_bundle)).ok_or(Refusal::InvalidOwnBundle)?;
+    if items.is_empty() {
+        return Err(Refusal::NoItems);
+    }
+    let mut bundles = vec![own.to_owned()];
+    bundles.extend(
+        unread
+            .iter()
+            .filter_map(|bundle| usable(Some(bundle)))
+            .map(str::to_owned),
+    );
+    for item in items {
+        if !item.x.is_finite() {
+            return Err(Refusal::InvalidPosition);
+        }
+        let bundle = usable(item.bundle.as_deref());
+        if item.x > boundary_x {
+            bundles.push(bundle.ok_or(Refusal::UnnamedVisibleItem)?.to_owned());
+        } else if let Some(bundle) = bundle.filter(|bundle| is_system(bundle)) {
+            bundles.push(bundle.to_owned());
+        }
+    }
+    bundles.sort();
+    bundles.dedup();
+    Ok(Hold {
+        system_items: SYSTEM_ITEMS.collect(),
+        bundles,
+    })
+}
+
+/// Number of apps with icons on both sides of `boundary_x`. macOS hides an app's icons
+/// together, so these stay visible as a whole; the UI says so.
+#[must_use]
+pub fn split_apps(items: &[AppItem], boundary_x: f64) -> usize {
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    for item in items.iter().filter(|item| item.x.is_finite()) {
+        let Some(bundle) = usable(item.bundle.as_deref()) else {
+            continue;
+        };
+        if is_system(bundle) {
+            continue;
+        }
+        if item.x > boundary_x {
+            right.push(bundle);
+        } else {
+            left.push(bundle);
+        }
+    }
+    left.sort_unstable();
+    left.dedup();
+    left.iter().filter(|bundle| right.contains(bundle)).count()
+}
+
+/// Whether an app bundle at `bundle_path` sits in `/Applications` or `~/Applications`, the
+/// folders where macOS matches allowed apps by bundle id.
+#[must_use]
+pub fn is_in_applications(bundle_path: &str, home: Option<&str>) -> bool {
+    let is_app = std::path::Path::new(bundle_path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("app"));
+    if !is_app || bundle_path.contains("/../") {
+        return false;
+    }
+    let user = home.map(|home| format!("{}/Applications/", home.trim_end_matches('/')));
+    bundle_path.starts_with("/Applications/")
+        || user.is_some_and(|user| bundle_path.starts_with(&user))
+}
+
+/// What to do at launch, given whether the previous session ended while holding a restriction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Startup {
+    pub hide_on_launch: bool,
+    /// Keep native hiding off for this session, so a crash during hiding cannot repeat in a loop.
+    pub block_native: bool,
+}
+
+/// macOS drops the restriction when the holding process exits, so a dirty start only needs to
+/// avoid hiding again right away.
+#[must_use]
+pub fn startup(dirty: bool, hide_on_launch: bool) -> Startup {
+    Startup {
+        hide_on_launch: hide_on_launch && !dirty,
+        block_native: dirty,
+    }
+}
+
+/// Why the engine could not do what was asked. Carries no names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineError {
+    /// The private classes or selectors are missing.
+    Unavailable,
+    /// The objects could not be created.
+    Rejected,
+    /// macOS reported an error.
+    Failed,
+}
+
+/// The private restriction, as seen by core. Activation is asynchronous: its result reaches
+/// [`Controller::on_result`] later, on the main thread.
+pub trait VisibilityEngine {
+    fn is_available(&self) -> bool;
+    /// Starts activating `hold` under `generation`.
+    ///
+    /// # Errors
+    /// Returns an error when the activation could not even start.
+    fn activate(&mut self, generation: u64, hold: &Hold) -> Result<(), EngineError>;
+    /// Drops the restriction started under `generation`, pending or active. Must be idempotent.
+    ///
+    /// # Errors
+    /// Returns an error when macOS could not be told; process exit still releases it.
+    fn release(&mut self, generation: u64) -> Result<(), EngineError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum State {
+    Released,
+    /// Waiting for `generation`; `previous` is still held until the new one lands.
+    Pending {
+        generation: u64,
+        hold: Hold,
+        previous: Option<u64>,
+    },
+    Held {
+        generation: u64,
+        hold: Hold,
+    },
+}
+
+/// The result of a controller call, for the delegate to apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Nothing changed.
+    Unchanged,
+    /// An activation is in flight.
+    Pending,
+    /// The restriction is active.
+    Held,
+    /// No restriction is held.
+    Released,
+    /// Something failed: nothing is held any more and the separator must be used from now on.
+    FailedOpen(EngineError),
+}
+
+/// Tracks the restriction through generations, so a late answer never wins over a newer wish.
+#[derive(Debug)]
+pub struct Controller<E> {
+    engine: E,
+    state: State,
+    next_generation: u64,
+}
+
+impl<E: VisibilityEngine> Controller<E> {
+    pub fn new(engine: E) -> Self {
+        Self {
+            engine,
+            state: State::Released,
+            next_generation: 1,
+        }
+    }
+
+    pub fn engine(&self) -> &E {
+        &self.engine
+    }
+
+    /// Whether a restriction is held or being activated.
+    #[must_use]
+    pub fn is_holding(&self) -> bool {
+        self.state != State::Released
+    }
+
+    /// Asks for `hold`. An identical hold already held or in flight is left alone.
+    pub fn hold(&mut self, hold: Hold) -> Outcome {
+        match &self.state {
+            State::Held { hold: current, .. } if *current == hold => return Outcome::Unchanged,
+            State::Pending { hold: current, .. } if *current == hold => return Outcome::Pending,
+            _ => {}
+        }
+        self.activate(hold)
+    }
+
+    /// Activates the current hold again (displays or Spaces changed), swapping restrictions.
+    pub fn reapply(&mut self) -> Outcome {
+        match &self.state {
+            State::Held { hold, .. } | State::Pending { hold, .. } => {
+                let hold = hold.clone();
+                self.activate(hold)
+            }
+            State::Released => Outcome::Unchanged,
+        }
+    }
+
+    fn activate(&mut self, hold: Hold) -> Outcome {
+        if !self.engine.is_available() {
+            return self.fail_open(EngineError::Unavailable);
+        }
+        let previous = match std::mem::replace(&mut self.state, State::Released) {
+            State::Released => None,
+            State::Held { generation, .. } => Some(generation),
+            State::Pending {
+                generation,
+                previous,
+                ..
+            } => {
+                // The superseded activation must never land.
+                let _ = self.engine.release(generation);
+                previous
+            }
+        };
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        if let Err(error) = self.engine.activate(generation, &hold) {
+            if let Some(previous) = previous {
+                let _ = self.engine.release(previous);
+            }
+            let _ = self.engine.release(generation);
+            return Outcome::FailedOpen(error);
+        }
+        self.state = State::Pending {
+            generation,
+            hold,
+            previous,
+        };
+        Outcome::Pending
+    }
+
+    /// Applies an activation result delivered by the engine.
+    pub fn on_result(&mut self, generation: u64, result: Result<(), EngineError>) -> Outcome {
+        let State::Pending {
+            generation: pending,
+            hold,
+            previous,
+        } = &self.state
+        else {
+            return self.drop_stale(generation, result);
+        };
+        if *pending != generation {
+            return self.drop_stale(generation, result);
+        }
+        match result {
+            Ok(()) => {
+                if let Some(previous) = previous {
+                    let _ = self.engine.release(*previous);
+                }
+                self.state = State::Held {
+                    generation,
+                    hold: hold.clone(),
+                };
+                Outcome::Held
+            }
+            Err(error) => self.fail_open(error),
+        }
+    }
+
+    fn drop_stale(&mut self, generation: u64, result: Result<(), EngineError>) -> Outcome {
+        if result.is_ok() {
+            let _ = self.engine.release(generation);
+        }
+        Outcome::Unchanged
+    }
+
+    /// Releases everything. A release error still ends released here, but the engine is no
+    /// longer trusted for this session.
+    pub fn release(&mut self) -> Outcome {
+        let mut error = None;
+        for generation in self.generations() {
+            if let Err(failure) = self.engine.release(generation) {
+                error = Some(failure);
+            }
+        }
+        let was_holding = self.is_holding();
+        self.state = State::Released;
+        match error {
+            Some(error) => Outcome::FailedOpen(error),
+            None if was_holding => Outcome::Released,
+            None => Outcome::Unchanged,
+        }
+    }
+
+    fn fail_open(&mut self, error: EngineError) -> Outcome {
+        for generation in self.generations() {
+            let _ = self.engine.release(generation);
+        }
+        self.state = State::Released;
+        Outcome::FailedOpen(error)
+    }
+
+    fn generations(&self) -> Vec<u64> {
+        match &self.state {
+            State::Released => Vec::new(),
+            State::Held { generation, .. } => vec![*generation],
+            State::Pending {
+                generation,
+                previous,
+                ..
+            } => std::iter::once(*generation).chain(*previous).collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OWN: &str = "io.github.djbrunoramon.pinscher";
+
+    fn env() -> Environment {
+        Environment {
+            os_major: 27,
+            enabled: true,
+            engine_available: true,
+            accessibility: true,
+            in_applications: true,
+            blocked: false,
+        }
+    }
+
+    fn item(bundle: &str, x: f64) -> AppItem {
+        AppItem {
+            bundle: Some(bundle.to_owned()),
+            x,
+        }
+    }
+
+    #[test]
+    fn native_only_when_every_check_passes() {
+        assert_eq!(mode(env()), Mode::Native);
+    }
+
+    #[test]
+    fn falls_back_to_the_separator_with_a_reason() {
+        let cases = [
+            (
+                Environment {
+                    enabled: false,
+                    ..env()
+                },
+                Fallback::Disabled,
+            ),
+            (
+                Environment {
+                    os_major: 26,
+                    ..env()
+                },
+                Fallback::UnsupportedOs,
+            ),
+            (
+                Environment {
+                    os_major: 28,
+                    ..env()
+                },
+                Fallback::UnsupportedOs,
+            ),
+            (
+                Environment {
+                    engine_available: false,
+                    ..env()
+                },
+                Fallback::EngineUnavailable,
+            ),
+            (
+                Environment {
+                    in_applications: false,
+                    ..env()
+                },
+                Fallback::OutsideApplications,
+            ),
+            (
+                Environment {
+                    blocked: true,
+                    ..env()
+                },
+                Fallback::Blocked,
+            ),
+            (
+                Environment {
+                    accessibility: false,
+                    ..env()
+                },
+                Fallback::AccessibilityMissing,
+            ),
+        ];
+        for (environment, fallback) in cases {
+            assert_eq!(mode(environment), Mode::Separator(fallback));
+        }
+    }
+
+    #[test]
+    fn apps_right_of_the_separator_stay_visible() {
+        let items = [
+            item("com.example.left", 100.0),
+            item("com.example.right", 900.0),
+        ];
+        let hold = allow_list(&items, 500.0, OWN, &[]).unwrap();
+        assert_eq!(hold.bundles, ["com.example.right", OWN]);
+        assert_eq!(hold.system_items, (0..64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn pinscher_is_always_allowed() {
+        let hold = allow_list(&[item("com.example.left", 1.0)], 500.0, OWN, &[]).unwrap();
+        assert_eq!(hold.bundles, [OWN]);
+    }
+
+    #[test]
+    fn refuses_when_nothing_was_read() {
+        assert_eq!(allow_list(&[], 500.0, OWN, &[]), Err(Refusal::NoItems));
+    }
+
+    #[test]
+    fn apps_that_did_not_answer_stay_visible() {
+        let items = [item("com.example.left", 1.0)];
+        let unread = ["com.example.silent".to_owned(), String::new()];
+        let hold = allow_list(&items, 500.0, OWN, &unread).unwrap();
+        assert_eq!(hold.bundles, ["com.example.silent", OWN]);
+    }
+
+    #[test]
+    fn system_items_are_never_hidden_by_default() {
+        let items = [
+            item("com.apple.controlcenter", 100.0),
+            item("com.apple.systemuiserver", 900.0),
+        ];
+        let hold = allow_list(&items, 500.0, OWN, &[]).unwrap();
+        assert!(hold.bundles.contains(&"com.apple.controlcenter".to_owned()));
+        assert!(
+            hold.bundles
+                .contains(&"com.apple.systemuiserver".to_owned())
+        );
+        assert!(
+            SYSTEM_ITEMS
+                .clone()
+                .all(|id| hold.system_items.contains(&id))
+        );
+    }
+
+    #[test]
+    fn an_app_with_several_items_is_visible_if_any_item_is() {
+        let items = [
+            item("com.example.multi", 100.0),
+            item("com.example.multi", 900.0),
+        ];
+        let hold = allow_list(&items, 500.0, OWN, &[]).unwrap();
+        assert_eq!(hold.bundles, ["com.example.multi", OWN]);
+        assert_eq!(split_apps(&items, 500.0), 1);
+    }
+
+    #[test]
+    fn counts_each_split_app_once_and_ignores_system_and_whole_apps() {
+        let items = [
+            item("com.example.a", 100.0),
+            item("com.example.a", 120.0),
+            item("com.example.a", 900.0),
+            item("com.example.b", 100.0),
+            item("com.apple.controlcenter", 100.0),
+            item("com.apple.controlcenter", 900.0),
+        ];
+        assert_eq!(split_apps(&items, 500.0), 1);
+    }
+
+    #[test]
+    fn duplicates_collapse_so_equal_choices_compare_equal() {
+        let one = allow_list(
+            &[item("com.example.b", 900.0), item("com.example.a", 950.0)],
+            500.0,
+            OWN,
+            &[],
+        );
+        let other = allow_list(
+            &[
+                item("com.example.a", 900.0),
+                item("com.example.b", 910.0),
+                item("com.example.a", 990.0),
+            ],
+            500.0,
+            OWN,
+            &[],
+        );
+        assert_eq!(one, other);
+    }
+
+    #[test]
+    fn refuses_when_a_visible_item_cannot_be_named() {
+        let items = [AppItem {
+            bundle: None,
+            x: 900.0,
+        }];
+        assert_eq!(
+            allow_list(&items, 500.0, OWN, &[]),
+            Err(Refusal::UnnamedVisibleItem)
+        );
+        let empty = [item("", 900.0)];
+        assert_eq!(
+            allow_list(&empty, 500.0, OWN, &[]),
+            Err(Refusal::UnnamedVisibleItem)
+        );
+        let control = [item("com.example\u{0}evil", 900.0)];
+        assert_eq!(
+            allow_list(&control, 500.0, OWN, &[]),
+            Err(Refusal::UnnamedVisibleItem)
+        );
+        let long = [item(&"a".repeat(300), 900.0)];
+        assert_eq!(
+            allow_list(&long, 500.0, OWN, &[]),
+            Err(Refusal::UnnamedVisibleItem)
+        );
+    }
+
+    #[test]
+    fn unnamed_items_on_the_hidden_side_are_simply_hidden() {
+        let items = [AppItem {
+            bundle: None,
+            x: 100.0,
+        }];
+        assert_eq!(allow_list(&items, 500.0, OWN, &[]).unwrap().bundles, [OWN]);
+    }
+
+    #[test]
+    fn refuses_unknown_geometry() {
+        assert_eq!(
+            allow_list(&[], f64::NAN, OWN, &[]),
+            Err(Refusal::InvalidBoundary)
+        );
+        assert_eq!(
+            allow_list(&[], f64::INFINITY, OWN, &[]),
+            Err(Refusal::InvalidBoundary)
+        );
+        assert_eq!(
+            allow_list(&[item("com.example.a", f64::NAN)], 500.0, OWN, &[]),
+            Err(Refusal::InvalidPosition)
+        );
+        assert_eq!(
+            allow_list(&[item("com.example.a", 1.0)], 500.0, "", &[]),
+            Err(Refusal::InvalidOwnBundle)
+        );
+    }
+
+    #[test]
+    fn negative_coordinates_from_a_display_on_the_left_work() {
+        let items = [
+            item("com.example.left", -2400.0),
+            item("com.example.right", -300.0),
+        ];
+        let hold = allow_list(&items, -1000.0, OWN, &[]).unwrap();
+        assert_eq!(hold.bundles, ["com.example.right", OWN]);
+    }
+
+    #[test]
+    fn only_bundles_in_an_applications_folder_qualify() {
+        let home = Some("/Users/someone");
+        assert!(is_in_applications("/Applications/Pinscher.app", home));
+        assert!(is_in_applications(
+            "/Applications/Utilities/Pinscher.app",
+            home
+        ));
+        assert!(is_in_applications(
+            "/Users/someone/Applications/Pinscher.app",
+            Some("/Users/someone/")
+        ));
+        assert!(!is_in_applications(
+            "/Users/someone/Downloads/Pinscher.app",
+            home
+        ));
+        assert!(!is_in_applications(
+            "/Users/other/Applications/Pinscher.app",
+            home
+        ));
+        assert!(!is_in_applications(
+            "/Applications/../tmp/Pinscher.app",
+            home
+        ));
+        assert!(!is_in_applications("/repo/target/debug", home));
+        assert!(is_in_applications("/Applications/Pinscher.app", None));
+        assert!(!is_in_applications("/ApplicationsX/Pinscher.app", home));
+    }
+
+    #[test]
+    fn dirty_start_skips_hiding_and_native_mode_once() {
+        assert_eq!(
+            startup(true, true),
+            Startup {
+                hide_on_launch: false,
+                block_native: true
+            }
+        );
+        assert_eq!(
+            startup(false, true),
+            Startup {
+                hide_on_launch: true,
+                block_native: false
+            }
+        );
+        assert!(!startup(false, false).hide_on_launch);
+    }
+
+    #[derive(Debug, Default)]
+    struct FakeEngine {
+        unavailable: bool,
+        fail_activate: bool,
+        fail_release: bool,
+        active: Vec<u64>,
+        released: Vec<u64>,
+        activations: Vec<(u64, Hold)>,
+    }
+
+    impl VisibilityEngine for FakeEngine {
+        fn is_available(&self) -> bool {
+            !self.unavailable
+        }
+        fn activate(&mut self, generation: u64, hold: &Hold) -> Result<(), EngineError> {
+            if self.fail_activate {
+                return Err(EngineError::Rejected);
+            }
+            self.active.push(generation);
+            self.activations.push((generation, hold.clone()));
+            Ok(())
+        }
+        fn release(&mut self, generation: u64) -> Result<(), EngineError> {
+            self.active.retain(|active| *active != generation);
+            self.released.push(generation);
+            if self.fail_release {
+                Err(EngineError::Failed)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn hold_of(bundles: &[&str]) -> Hold {
+        Hold {
+            system_items: SYSTEM_ITEMS.collect(),
+            bundles: bundles.iter().map(|b| (*b).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn hold_then_result_then_release() {
+        let mut controller = Controller::new(FakeEngine::default());
+        assert_eq!(controller.hold(hold_of(&[OWN])), Outcome::Pending);
+        assert!(controller.is_holding());
+        assert_eq!(controller.on_result(1, Ok(())), Outcome::Held);
+        assert_eq!(controller.hold(hold_of(&[OWN])), Outcome::Unchanged);
+        assert_eq!(controller.release(), Outcome::Released);
+        assert!(!controller.is_holding());
+        assert_eq!(controller.engine().active.len(), 0);
+        assert_eq!(controller.release(), Outcome::Unchanged);
+    }
+
+    #[test]
+    fn unavailable_engine_fails_open() {
+        let mut controller = Controller::new(FakeEngine {
+            unavailable: true,
+            ..FakeEngine::default()
+        });
+        assert_eq!(
+            controller.hold(hold_of(&[OWN])),
+            Outcome::FailedOpen(EngineError::Unavailable)
+        );
+        assert!(!controller.is_holding());
+        assert_eq!(controller.engine().activations.len(), 0);
+    }
+
+    #[test]
+    fn activation_error_fails_open_and_keeps_nothing() {
+        let mut controller = Controller::new(FakeEngine {
+            fail_activate: true,
+            ..FakeEngine::default()
+        });
+        assert_eq!(
+            controller.hold(hold_of(&[OWN])),
+            Outcome::FailedOpen(EngineError::Rejected)
+        );
+        assert!(!controller.is_holding());
+    }
+
+    #[test]
+    fn asynchronous_error_fails_open() {
+        let mut controller = Controller::new(FakeEngine::default());
+        controller.hold(hold_of(&[OWN]));
+        assert_eq!(
+            controller.on_result(1, Err(EngineError::Failed)),
+            Outcome::FailedOpen(EngineError::Failed)
+        );
+        assert!(!controller.is_holding());
+        assert_eq!(controller.engine().active.len(), 0);
+    }
+
+    #[test]
+    fn release_error_is_reported_and_still_ends_released() {
+        let mut controller = Controller::new(FakeEngine {
+            fail_release: true,
+            ..FakeEngine::default()
+        });
+        controller.hold(hold_of(&[OWN]));
+        controller.on_result(1, Ok(()));
+        assert_eq!(
+            controller.release(),
+            Outcome::FailedOpen(EngineError::Failed)
+        );
+        assert!(!controller.is_holding());
+    }
+
+    #[test]
+    fn a_late_success_after_expanding_is_released_at_once() {
+        let mut controller = Controller::new(FakeEngine::default());
+        controller.hold(hold_of(&[OWN]));
+        assert_eq!(controller.release(), Outcome::Released);
+        assert_eq!(controller.on_result(1, Ok(())), Outcome::Unchanged);
+        assert!(!controller.is_holding());
+        assert_eq!(controller.engine().released, [1, 1]);
+    }
+
+    #[test]
+    fn a_newer_wish_supersedes_a_pending_one() {
+        let mut controller = Controller::new(FakeEngine::default());
+        controller.hold(hold_of(&[OWN]));
+        assert_eq!(
+            controller.hold(hold_of(&["com.example.a", OWN])),
+            Outcome::Pending
+        );
+        assert_eq!(controller.engine().released, [1]);
+        assert_eq!(controller.on_result(1, Ok(())), Outcome::Unchanged);
+        assert_eq!(controller.on_result(2, Ok(())), Outcome::Held);
+        assert_eq!(controller.engine().active, [2]);
+    }
+
+    #[test]
+    fn reapply_swaps_restrictions_after_the_new_one_lands() {
+        let mut controller = Controller::new(FakeEngine::default());
+        assert_eq!(controller.reapply(), Outcome::Unchanged);
+        controller.hold(hold_of(&[OWN]));
+        controller.on_result(1, Ok(()));
+        assert_eq!(controller.reapply(), Outcome::Pending);
+        // The old restriction stays until the new one is active: no flash of hidden icons.
+        assert_eq!(controller.engine().active, [1, 2]);
+        assert_eq!(controller.on_result(2, Ok(())), Outcome::Held);
+        assert_eq!(controller.engine().active, [2]);
+        assert_eq!(controller.engine().activations[1].1, hold_of(&[OWN]));
+    }
+
+    #[test]
+    fn a_failed_reapply_releases_the_old_restriction_too() {
+        let mut controller = Controller::new(FakeEngine::default());
+        controller.hold(hold_of(&[OWN]));
+        controller.on_result(1, Ok(()));
+        controller.reapply();
+        assert_eq!(
+            controller.on_result(2, Err(EngineError::Failed)),
+            Outcome::FailedOpen(EngineError::Failed)
+        );
+        assert_eq!(controller.engine().active.len(), 0);
+    }
+
+    #[test]
+    fn a_stale_error_changes_nothing() {
+        let mut controller = Controller::new(FakeEngine::default());
+        controller.hold(hold_of(&[OWN]));
+        controller.on_result(1, Ok(()));
+        assert_eq!(
+            controller.on_result(7, Err(EngineError::Failed)),
+            Outcome::Unchanged
+        );
+        assert!(controller.is_holding());
+    }
+}
