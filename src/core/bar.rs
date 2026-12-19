@@ -39,6 +39,79 @@ pub fn collapsed_length(screen_width: f64) -> f64 {
     }
 }
 
+/// Geometry in `AppKit` points. The screen number is only used within one snapshot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Screen {
+    pub number: u32,
+    pub x: f64,
+    pub y: f64,
+    pub width: Option<f64>,
+    pub usable_left: f64,
+    pub scale: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ItemPosition {
+    pub screen: Screen,
+    pub x: f64,
+}
+
+/// Compares two visible items only when both belong to the same display snapshot.
+#[must_use]
+pub fn same_screen_layout(icon: ItemPosition, separator: ItemPosition) -> Option<Layout> {
+    let screen = icon.screen;
+    if screen != separator.screen || !screen.y.is_finite() {
+        return None;
+    }
+    let width = screen.width?;
+    let icon_x = icon.x - screen.x;
+    let separator_x = separator.x - screen.x;
+    (width.is_finite()
+        && [icon_x, separator_x]
+            .iter()
+            .all(|x| (0.0..width).contains(x)))
+    .then_some(Layout {
+        icon_x,
+        separator_x,
+    })
+}
+
+/// Caps the legacy length by the room left on every affected screen. The observed
+/// trailing space is reserved on each bar. All coordinates remain in points; scale
+/// rounds the cap down to a device pixel. Missing bounds or no room to grow means
+/// leaving both dividers thin.
+#[must_use]
+pub fn safe_collapsed_length(screens: &[Screen], trailing: f64, thin: f64) -> Option<f64> {
+    if screens.is_empty()
+        || !trailing.is_finite()
+        || trailing < 0.0
+        || !thin.is_finite()
+        || thin <= 0.0
+    {
+        return None;
+    }
+    screens
+        .iter()
+        .try_fold(COLLAPSED_MAX_LENGTH, |limit, screen| {
+            let width = screen.width?;
+            let left = screen.usable_left - screen.x;
+            if !width.is_finite()
+                || !(0.0..width).contains(&left)
+                || !screen.scale.is_finite()
+                || screen.scale < 1.0
+            {
+                return None;
+            }
+            let room = width - left - trailing;
+            let cap = collapsed_length(width).min(room);
+            if cap <= thin {
+                return None;
+            }
+            let rounded = (cap * screen.scale).floor() / screen.scale;
+            (rounded > thin).then_some(limit.min(rounded))
+        })
+}
+
 /// Horizontal screen position (left edge, in points) of the items Pinscher owns.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Layout {
@@ -53,6 +126,8 @@ pub enum Blocked {
     SeparatorRightOfIcon,
     /// Item positions are unknown (for example, the menu bar is not on screen).
     LayoutUnknown,
+    /// The affected bars have no verified room to grow the separator.
+    NoSafeLength,
 }
 
 /// What the platform layer must do after a request.
@@ -223,6 +298,16 @@ impl Bar {
         }
     }
 
+    /// Reveals both sections and invalidates outstanding collapse requests.
+    pub fn recover_expanded(&mut self) -> Action {
+        if self.revealing_all && !self.user_expanded {
+            return Action::None;
+        }
+        let action = self.reveal_all();
+        self.user_expanded = false;
+        action
+    }
+
     /// Flips between expanded and collapsed. `layout` is only needed to collapse.
     pub fn toggle(&mut self, layout: Option<Layout>) -> Action {
         match self.visibility {
@@ -270,6 +355,129 @@ impl Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const INTERNAL: Screen = Screen {
+        number: 1,
+        x: 0.0,
+        y: 0.0,
+        width: Some(1440.0),
+        usable_left: 0.0,
+        scale: 2.0,
+    };
+    const EXTERNAL: Screen = Screen {
+        number: 2,
+        x: -2560.0,
+        y: 0.0,
+        width: Some(2560.0),
+        usable_left: -2560.0,
+        scale: 1.0,
+    };
+
+    #[test]
+    fn collapse_length_respects_every_affected_screen_in_points() {
+        assert_eq!(safe_collapsed_length(&[INTERNAL], 100.0, 20.0), Some(648.0));
+        assert_eq!(safe_collapsed_length(&[EXTERNAL], 100.0, 20.0), Some(900.0));
+        assert_eq!(
+            safe_collapsed_length(&[EXTERNAL, INTERNAL], 100.0, 20.0),
+            Some(648.0)
+        );
+    }
+
+    #[test]
+    fn notch_and_scale_limit_the_separator_without_crossing_the_boundary() {
+        let screen = Screen {
+            usable_left: 890.2,
+            ..INTERNAL
+        };
+        assert_eq!(
+            safe_collapsed_length(&[screen, EXTERNAL], 100.0, 20.0),
+            Some(449.5)
+        );
+        for usable_left in [1340.0, 1339.0, 1320.0] {
+            assert_eq!(
+                safe_collapsed_length(
+                    &[Screen {
+                        usable_left,
+                        ..screen
+                    }],
+                    100.0,
+                    20.0
+                ),
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn unverified_width_or_removed_screen_prevents_collapse() {
+        for width in [None, Some(0.0), Some(f64::NAN)] {
+            assert_eq!(
+                safe_collapsed_length(&[Screen { width, ..INTERNAL }], 100.0, 20.0),
+                None
+            );
+        }
+        assert_eq!(safe_collapsed_length(&[], 100.0, 20.0), None);
+        assert_eq!(
+            safe_collapsed_length(&[INTERNAL, EXTERNAL], 1420.0, 20.0),
+            None
+        );
+    }
+
+    #[test]
+    fn ordering_uses_one_screen_including_when_external_is_left_or_above() {
+        let icon = ItemPosition {
+            screen: EXTERNAL,
+            x: -100.0,
+        };
+        let separator = ItemPosition {
+            screen: EXTERNAL,
+            x: -200.0,
+        };
+        assert_eq!(
+            same_screen_layout(icon, separator),
+            Some(Layout {
+                icon_x: 2460.0,
+                separator_x: 2360.0
+            }),
+        );
+        for screen in [
+            INTERNAL,
+            Screen {
+                x: -2560.0,
+                y: 1200.0,
+                ..INTERNAL
+            },
+        ] {
+            assert_eq!(
+                same_screen_layout(
+                    icon,
+                    ItemPosition {
+                        screen,
+                        ..separator
+                    }
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_reconfiguration_recovers_once_and_cancels_pending_collapse() {
+        let mut bar = Bar::default();
+        bar.set_auto_hide(Some(Duration::from_secs(5)));
+        let generation = bar.startup_collapse(Duration::ZERO).generation;
+        assert_eq!(
+            bar.collapse(Some(ORDERED)),
+            Action::Apply(Visibility::Collapsed)
+        );
+        assert_eq!(safe_collapsed_length(&[], 100.0, 20.0), None);
+        assert_eq!(bar.recover_expanded(), Action::Apply(Visibility::Expanded));
+        assert_eq!(bar.visibility(), Visibility::Expanded);
+        assert!(bar.revealing_all());
+        assert_eq!(bar.pending_collapse(), None);
+        assert_eq!(bar.on_timer(generation, Some(ORDERED)), Action::None);
+        assert_eq!(bar.recover_expanded(), Action::None);
+    }
 
     const ORDERED: Layout = Layout {
         icon_x: 1200.0,
