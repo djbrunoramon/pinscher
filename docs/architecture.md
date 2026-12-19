@@ -21,9 +21,13 @@ flowchart LR
 
 ## Toggle flow
 
-A click on the Pinscher status item is handled by `platform::status_bar` and forwarded by `app.rs` to `core::bar`. The core decides whether collapsing is safe based on the item layout: the separator must be left of the Pinscher icon. The app then asks the status bar adapter to show the selected visibility by resizing the separator.
+A click, shortcut or timer reaches the core through the application delegate. The platform reads the button windows and provides their local X coordinates only when both are visible on the same display. The core checks that the separator is to the left of the Pinscher icon.
 
-The separator expands to 10,000 points when collapsed. This is intentionally wider than a display, pushing menu bar items to its left off-screen. When expanded, it returns to its normal variable length.
+The collapsed separator is an empty status item. Its preferred length remains 45% of a display’s width, capped at 900 points. The core checks each relevant display and also limits the length to its unobscured top-right span, less the space measured to the right of the separator on its source bar. The calculation stays in points and rounds each cap down using that screen’s backing scale. The app uses the smallest cap across the displays with separate Spaces, or the primary bar when Spaces are shared. An unverified bound or too little room to grow leads to expansion. The basic path estimates shared bar capacity from the source bar’s trailing space and the display bounds. The active app’s menus and the system’s final item placement can further limit visibility.
+
+Only one separator grows at a time. When the normal section is collapsed, it also covers the items farther left in the always-hidden section. When the normal section is expanded, the always-hidden divider can grow after its own geometry and order checks.
+
+The application delegate revalidates on display configuration and active Space notifications. A new safe length is applied only when it differs from the current setting. If revalidation fails, both separators return to variable length and pending auto-collapse work is cancelled. The system still handles the placement of other apps’ items. See the [manual multi-display validation](validacao-manual-multi-monitor.md) for the cases that need physical testing.
 
 ## Configuration
 
