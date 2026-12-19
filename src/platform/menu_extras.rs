@@ -3,6 +3,7 @@
 //! AX objects stay in this adapter; callers receive only core items and system error codes.
 
 use crate::core::layout::{RawItem, Rect};
+use crate::core::native_visibility::AppItem;
 use crate::platform::permissions;
 use objc2_app_kit::NSWorkspace;
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
@@ -49,6 +50,47 @@ pub fn items() -> Vec<RawItem> {
         }
     }
     items
+}
+
+/// Other apps' status items with their bundle id (or none), for native hiding, plus the bundle
+/// ids of apps that did not answer (timeout or error other than "no menu extras"). Never
+/// requests permission. Bundle ids only feed the allow-list and are never logged.
+#[must_use]
+pub fn app_items() -> (Vec<AppItem>, Vec<String>) {
+    let mut items = Vec::new();
+    let mut unread = Vec::new();
+    if !permissions::granted().accessibility {
+        return (items, unread);
+    }
+    let own_pid = i32::try_from(std::process::id()).unwrap_or_default();
+    for app in NSWorkspace::sharedWorkspace().runningApplications() {
+        let owner_pid = app.processIdentifier();
+        if owner_pid == own_pid {
+            continue;
+        }
+        let bundle = app.bundleIdentifier().map(|id| id.to_string());
+        let children = match children(owner_pid) {
+            Ok(children) => children,
+            Err(AXError::NoValue | AXError::AttributeUnsupported | AXError::NotImplemented) => {
+                continue;
+            }
+            Err(_) => {
+                unread.extend(bundle);
+                continue;
+            }
+        };
+        items.extend(
+            children
+                .iter()
+                .filter_map(|child| frame(child))
+                .filter(|frame| frame.width > 0.0 && frame.height > 0.0)
+                .map(|frame| AppItem {
+                    bundle: bundle.clone(),
+                    x: frame.x,
+                }),
+        );
+    }
+    (items, unread)
 }
 
 /// Finds the same title within four points of `x` and presses the closest item.
