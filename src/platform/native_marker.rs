@@ -15,9 +15,14 @@ pub fn exists() -> bool {
 }
 
 /// Creates or removes the marker. Failures are logged by kind only.
-pub fn set(holding: bool) {
+///
+/// # Errors
+/// Returns the I/O error kind when the marker could not be written or removed, or
+/// `NotFound` when there is no configuration folder to put it in.
+pub fn set(holding: bool) -> Result<(), std::io::ErrorKind> {
     let Some(path) = path() else {
-        return;
+        tracing::warn!("native marker has no folder");
+        return Err(std::io::ErrorKind::NotFound);
     };
     let result = if holding {
         path.parent()
@@ -29,7 +34,8 @@ pub fn set(holding: bool) {
             other => other,
         }
     };
-    if let Err(error) = result {
+    result.map_err(|error| {
         tracing::warn!(kind = ?error.kind(), "native marker");
-    }
+        error.kind()
+    })
 }

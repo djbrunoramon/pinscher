@@ -15,6 +15,7 @@ use crate::platform::native_visibility::{self as engine, NativeEngine};
 use crate::platform::status_bar::StatusBar;
 use crate::platform::{menu_extras, native_marker, permissions};
 use objc2::{DefinedClass, MainThreadOnly, sel};
+use std::time::Instant;
 
 pub(super) type NativeController = Controller<NativeEngine>;
 
@@ -27,7 +28,7 @@ impl AppDelegate {
         if dirty {
             // macOS already dropped the restriction with the old process; just do not hide again.
             tracing::warn!("previous session ended while hiding natively");
-            native_marker::set(false);
+            let _ = native_marker::set(false);
             self.set_warning(Text::NativeStatusBlocked);
         }
         self.ivars().native_blocked.set(startup.block_native);
@@ -123,11 +124,12 @@ impl AppDelegate {
                         return Some(false);
                     }
                 }
-                if matches!(
-                    refusal,
-                    Refusal::UnnamedVisibleItem | Refusal::UnnamedPartialRead
-                ) {
-                    self.set_warning(Text::WarningNativeUnnamedItem);
+                match refusal {
+                    Refusal::UnnamedVisibleItem => self.set_warning(Text::WarningNativeUnnamedItem),
+                    Refusal::UnnamedPartialRead => {
+                        self.set_warning(Text::WarningNativeUnreadableApp);
+                    }
+                    _ => {}
                 }
                 self.recover_native_expanded();
                 return Some(false);
@@ -142,7 +144,7 @@ impl AppDelegate {
             allowed = hold.bundles.len(),
             "native hold"
         );
-        let outcome = self.with_native(|native| native.hold(hold, geometry));
+        let outcome = self.with_native(|native| native.hold(hold, geometry, Instant::now()));
         Some(self.apply_native_outcome(outcome))
     }
 
@@ -175,7 +177,7 @@ impl AppDelegate {
             self.recover_native_expanded();
             return true;
         }
-        let outcome = self.with_native(NativeController::reapply);
+        let outcome = self.with_native(|native| native.reapply(Instant::now()));
         self.apply_native_outcome(outcome);
         true
     }
@@ -200,8 +202,16 @@ impl AppDelegate {
         self.apply_native_outcome(outcome);
     }
 
+    /// Runs every half second while anything may be held: activation deadline, release retry
+    /// and Accessibility revoked.
+    pub(super) fn on_native_tick(&self) {
+        let outcome = self.with_native(|native| native.tick(Instant::now()));
+        self.apply_native_outcome(outcome);
+        self.check_native_permission();
+    }
+
     /// Accessibility revoked while hiding: show everything.
-    pub(super) fn check_native_permission(&self) {
+    fn check_native_permission(&self) {
         if self.native_holding() && !permissions::granted().accessibility {
             tracing::info!("accessibility revoked while hiding natively");
             self.set_warning(Text::WarningNativeAccessibilityRevoked);
@@ -240,43 +250,53 @@ impl AppDelegate {
             .map_or(Outcome::Unchanged, call)
     }
 
-    /// Applies an outcome. Returns false when it failed open.
+    /// Applies an outcome. Returns false when it failed open. The marker is the controller's.
     fn apply_native_outcome(&self, outcome: Outcome) -> bool {
         match outcome {
             Outcome::Pending | Outcome::Held => {
-                native_marker::set(true);
-                self.ivars()
-                    .native_timer
-                    .borrow_mut()
-                    .observe_layout(self.as_target(), sel!(nativeTick:));
+                self.watch_native();
                 true
             }
             Outcome::Released => {
-                native_marker::set(false);
                 self.ivars().native_timer.borrow_mut().cancel();
                 true
             }
             Outcome::Unchanged => true,
             Outcome::FailedOpen(error) => {
                 tracing::warn!(?error, "native hiding failed; using the separator");
-                native_marker::set(false);
                 self.ivars().native_timer.borrow_mut().cancel();
                 self.ivars().native_blocked.set(true);
                 self.set_warning(Text::WarningNativeFailed);
                 self.show_everything();
                 false
             }
+            Outcome::ReleaseFailed(error) => {
+                // macOS may still hide icons. Keep the marker and retry on the timer; quitting
+                // also drops the restriction.
+                tracing::error!(?error, "native restriction could not be released");
+                self.watch_native();
+                self.ivars().native_blocked.set(true);
+                self.set_warning(Text::WarningNativeReleaseFailed);
+                self.show_everything();
+                false
+            }
         }
+    }
+
+    fn watch_native(&self) {
+        self.ivars()
+            .native_timer
+            .borrow_mut()
+            .observe_layout(self.as_target(), sel!(nativeTick:));
     }
 
     /// Releases and shows every icon (fail open).
     fn recover_native_expanded(&self) {
         let outcome = self.with_native(NativeController::release);
-        if let Outcome::FailedOpen(_) = outcome {
+        if let Outcome::FailedOpen(_) | Outcome::ReleaseFailed(_) = outcome {
             self.apply_native_outcome(outcome);
             return;
         }
-        native_marker::set(false);
         self.ivars().native_timer.borrow_mut().cancel();
         self.show_everything();
     }

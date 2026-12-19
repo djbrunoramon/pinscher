@@ -381,7 +381,7 @@ define_class!(
 
         #[unsafe(method(nativeTick:))]
         fn native_tick(&self, _sender: Option<&AnyObject>) {
-            self.check_native_permission();
+            self.on_native_tick();
         }
 
         #[unsafe(method(settingsNativeHiding:))]

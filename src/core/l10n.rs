@@ -93,6 +93,9 @@ pub enum Text {
     WarningNativeSplitApps,
     WarningNativeAccessibilityRevoked,
     WarningNativeNeedsAccessibility,
+    WarningNativeReleaseFailed,
+    WarningNativeUnreadableApp,
+    WarningNativeAppOutsideApplications,
 }
 
 /// Returns the translation of `text` in `lang`.
@@ -205,6 +208,15 @@ fn en(text: Text) -> &'static str {
         }
         Text::WarningNativeNeedsAccessibility => {
             "To hide icons on every display, allow Accessibility in Settings."
+        }
+        Text::WarningNativeReleaseFailed => {
+            "macOS did not confirm that hidden icons were shown again. Pinscher keeps trying; quit Pinscher to show them for sure."
+        }
+        Text::WarningNativeUnreadableApp => {
+            "An app did not answer and cannot be named, so nothing was hidden natively. Try again in a moment, or turn off native hiding in Settings."
+        }
+        Text::WarningNativeAppOutsideApplications => {
+            "An app that should stay visible runs outside the Applications folder, where macOS would hide it anyway, so nothing was hidden natively. Move it to Applications or left of the separator."
         }
     }
 }
@@ -322,6 +334,15 @@ fn pt_br(text: Text) -> &'static str {
         }
         Text::WarningNativeNeedsAccessibility => {
             "Para ocultar ícones em todas as telas, permita a Acessibilidade nos Ajustes."
+        }
+        Text::WarningNativeReleaseFailed => {
+            "O macOS não confirmou que os ícones ocultos voltaram. O Pinscher continua tentando; encerre o Pinscher para mostrá-los com certeza."
+        }
+        Text::WarningNativeUnreadableApp => {
+            "Um app não respondeu e não pode ser identificado, por isso nada foi ocultado no modo nativo. Tente de novo em instantes ou desligue a ocultação nativa nos Ajustes."
+        }
+        Text::WarningNativeAppOutsideApplications => {
+            "Um app que deveria ficar visível roda fora da pasta Aplicativos, onde o macOS o ocultaria mesmo assim, por isso nada foi ocultado no modo nativo. Mova-o para Aplicativos ou para a esquerda do separador."
         }
     }
 }

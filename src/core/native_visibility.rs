@@ -12,6 +12,7 @@
 
 use crate::core::layout::Rect;
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 /// The only macOS major version where the restriction has been checked.
 pub const NATIVE_OS_MAJOR: u32 = 27;
@@ -313,15 +314,22 @@ pub fn startup(dirty: bool, hide_on_launch: bool) -> Startup {
     }
 }
 
+/// How long an activation may wait for macOS's answer. Past it, everything is released.
+pub const ACTIVATION_DEADLINE: Duration = Duration::from_secs(5);
+
 /// Why the engine could not do what was asked. Carries no names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineError {
-    /// The private classes or selectors are missing.
+    /// The private classes or selectors are missing, or their signatures changed.
     Unavailable,
     /// The objects could not be created.
     Rejected,
     /// macOS reported an error.
     Failed,
+    /// The marker could not be written, so a crash could not be detected later.
+    Persist,
+    /// macOS did not answer an activation in time.
+    Timeout,
 }
 
 /// The private restriction, as seen by core. Activation is asynchronous: its result reaches
@@ -333,22 +341,31 @@ pub trait VisibilityEngine {
     /// # Errors
     /// Returns an error when the activation could not even start.
     fn activate(&mut self, generation: u64, hold: &Hold) -> Result<(), EngineError>;
-    /// Drops the restriction started under `generation`, pending or active. Must be idempotent.
+    /// Drops the restriction started under `generation`, pending or active. Must be idempotent,
+    /// and must keep what it needs to try again when it fails.
     ///
     /// # Errors
-    /// Returns an error when macOS could not be told; process exit still releases it.
+    /// Returns an error when macOS could not be told; the restriction may still be active.
     fn release(&mut self, generation: u64) -> Result<(), EngineError>;
+    /// Records on disk whether a restriction may be held, so the next launch can tell that this
+    /// one ended while holding.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Persist`] when the record could not be written or removed.
+    fn persist(&mut self, holding: bool) -> Result<(), EngineError>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
 enum State {
     Released,
-    /// Waiting for `generation`; `previous` is still held until the new one lands.
+    /// Waiting for `generation` until `deadline`; `previous` is still held until the new one
+    /// lands.
     Pending {
         generation: u64,
         hold: Hold,
         geometry: Geometry,
         previous: Option<u64>,
+        deadline: Instant,
     },
     Held {
         generation: u64,
@@ -366,18 +383,24 @@ pub enum Outcome {
     Pending,
     /// The restriction is active.
     Held,
-    /// No restriction is held.
+    /// No restriction is held, and the marker is gone.
     Released,
     /// Something failed: nothing is held any more and the separator must be used from now on.
     FailedOpen(EngineError),
+    /// Something failed and macOS could not be told to drop a restriction, so icons may still be
+    /// hidden. The marker stays and [`Controller::tick`] keeps trying; quitting also drops it.
+    ReleaseFailed(EngineError),
 }
 
 /// Tracks the restriction through generations, so a late answer never wins over a newer wish.
+/// The marker is written before any activation and removed only once nothing may be held.
 #[derive(Debug)]
 pub struct Controller<E> {
     engine: E,
     state: State,
     next_generation: u64,
+    /// Generations whose release failed; they may still be active.
+    stuck: Vec<u64>,
 }
 
 impl<E: VisibilityEngine> Controller<E> {
@@ -386,6 +409,7 @@ impl<E: VisibilityEngine> Controller<E> {
             engine,
             state: State::Released,
             next_generation: 1,
+            stuck: Vec::new(),
         }
     }
 
@@ -393,15 +417,15 @@ impl<E: VisibilityEngine> Controller<E> {
         &self.engine
     }
 
-    /// Whether a restriction is held or being activated.
+    /// Whether a restriction is held, being activated, or could not be confirmed released.
     #[must_use]
     pub fn is_holding(&self) -> bool {
-        self.state != State::Released
+        self.state != State::Released || !self.stuck.is_empty()
     }
 
     /// Asks for `hold`, decided on `geometry`. An identical hold on the same geometry, already
     /// held or in flight, is left alone.
-    pub fn hold(&mut self, hold: Hold, geometry: Geometry) -> Outcome {
+    pub fn hold(&mut self, hold: Hold, geometry: Geometry, now: Instant) -> Outcome {
         match &self.state {
             State::Held {
                 hold: current,
@@ -415,7 +439,7 @@ impl<E: VisibilityEngine> Controller<E> {
             } if *current == hold && *decided == geometry => return Outcome::Pending,
             _ => {}
         }
-        self.activate(hold, geometry)
+        self.activate(hold, geometry, now)
     }
 
     /// Whether the held list was decided on the arrangement `now`; see [`arrangement_matches`].
@@ -432,19 +456,23 @@ impl<E: VisibilityEngine> Controller<E> {
 
     /// Activates the current hold again (displays or Spaces changed), swapping restrictions.
     /// The caller must first check [`Controller::arrangement_matches`].
-    pub fn reapply(&mut self) -> Outcome {
+    pub fn reapply(&mut self, now: Instant) -> Outcome {
         match &self.state {
             State::Held { hold, geometry, .. } | State::Pending { hold, geometry, .. } => {
                 let (hold, geometry) = (hold.clone(), geometry.clone());
-                self.activate(hold, geometry)
+                self.activate(hold, geometry, now)
             }
             State::Released => Outcome::Unchanged,
         }
     }
 
-    fn activate(&mut self, hold: Hold, geometry: Geometry) -> Outcome {
+    fn activate(&mut self, hold: Hold, geometry: Geometry, now: Instant) -> Outcome {
         if !self.engine.is_available() {
             return self.fail_open(EngineError::Unavailable);
+        }
+        // Without the marker a crash while hiding would go unnoticed: never activate then.
+        if self.engine.persist(true).is_err() {
+            return self.fail_open(EngineError::Persist);
         }
         let previous = match std::mem::replace(&mut self.state, State::Released) {
             State::Released => None,
@@ -455,7 +483,7 @@ impl<E: VisibilityEngine> Controller<E> {
                 ..
             } => {
                 // The superseded activation must never land.
-                let _ = self.engine.release(generation);
+                self.release_generation(generation);
                 previous
             }
         };
@@ -463,16 +491,17 @@ impl<E: VisibilityEngine> Controller<E> {
         self.next_generation += 1;
         if let Err(error) = self.engine.activate(generation, &hold) {
             if let Some(previous) = previous {
-                let _ = self.engine.release(previous);
+                self.release_generation(previous);
             }
-            let _ = self.engine.release(generation);
-            return Outcome::FailedOpen(error);
+            self.release_generation(generation);
+            return self.settle(error);
         }
         self.state = State::Pending {
             generation,
             hold,
             geometry,
             previous,
+            deadline: now + ACTIVATION_DEADLINE,
         };
         Outcome::Pending
     }
@@ -484,6 +513,7 @@ impl<E: VisibilityEngine> Controller<E> {
             hold,
             geometry,
             previous,
+            ..
         } = &self.state
         else {
             return self.drop_stale(generation, result);
@@ -493,14 +523,15 @@ impl<E: VisibilityEngine> Controller<E> {
         }
         match result {
             Ok(()) => {
-                if let Some(previous) = previous {
-                    let _ = self.engine.release(*previous);
-                }
+                let previous = *previous;
                 self.state = State::Held {
                     generation,
                     hold: hold.clone(),
                     geometry: geometry.clone(),
                 };
+                if let Some(previous) = previous {
+                    self.release_generation(previous);
+                }
                 Outcome::Held
             }
             Err(error) => self.fail_open(error),
@@ -509,35 +540,83 @@ impl<E: VisibilityEngine> Controller<E> {
 
     fn drop_stale(&mut self, generation: u64, result: Result<(), EngineError>) -> Outcome {
         if result.is_ok() {
-            let _ = self.engine.release(generation);
+            self.release_generation(generation);
         }
         Outcome::Unchanged
     }
 
-    /// Releases everything. A release error still ends released here, but the engine is no
-    /// longer trusted for this session.
+    /// Releases everything. When macOS cannot be told, the generation is kept for
+    /// [`Controller::tick`] and the marker stays.
     pub fn release(&mut self) -> Outcome {
-        let mut error = None;
-        for generation in self.generations() {
-            if let Err(failure) = self.engine.release(generation) {
-                error = Some(failure);
-            }
-        }
         let was_holding = self.is_holding();
+        let mut generations = self.generations();
+        generations.append(&mut self.stuck);
         self.state = State::Released;
+        let mut error = None;
+        for generation in generations {
+            error = self.release_generation(generation).or(error);
+        }
         match error {
-            Some(error) => Outcome::FailedOpen(error),
-            None if was_holding => Outcome::Released,
+            Some(error) => Outcome::ReleaseFailed(error),
+            None if was_holding => {
+                self.clear_marker();
+                Outcome::Released
+            }
             None => Outcome::Unchanged,
         }
     }
 
+    /// Runs on a timer while anything may be held: fails open when an activation outlived its
+    /// deadline, and tries again to release what could not be released.
+    pub fn tick(&mut self, now: Instant) -> Outcome {
+        if let State::Pending { deadline, .. } = &self.state
+            && now >= *deadline
+        {
+            return self.fail_open(EngineError::Timeout);
+        }
+        if self.stuck.is_empty() {
+            return Outcome::Unchanged;
+        }
+        for generation in std::mem::take(&mut self.stuck) {
+            self.release_generation(generation);
+        }
+        if self.is_holding() {
+            return Outcome::Unchanged;
+        }
+        self.clear_marker();
+        Outcome::Released
+    }
+
     fn fail_open(&mut self, error: EngineError) -> Outcome {
         for generation in self.generations() {
-            let _ = self.engine.release(generation);
+            self.release_generation(generation);
         }
         self.state = State::Released;
-        Outcome::FailedOpen(error)
+        self.settle(error)
+    }
+
+    /// After a failure, with nothing in flight: the marker goes only if every release worked.
+    fn settle(&mut self, error: EngineError) -> Outcome {
+        if self.stuck.is_empty() {
+            self.clear_marker();
+            Outcome::FailedOpen(error)
+        } else {
+            Outcome::ReleaseFailed(error)
+        }
+    }
+
+    /// Releases one generation, keeping it for a retry when macOS could not be told.
+    fn release_generation(&mut self, generation: u64) -> Option<EngineError> {
+        let error = self.engine.release(generation).err()?;
+        if !self.stuck.contains(&generation) {
+            self.stuck.push(generation);
+        }
+        Some(error)
+    }
+
+    fn clear_marker(&mut self) {
+        // A marker left behind only skips native hiding once at the next launch.
+        let _ = self.engine.persist(false);
     }
 
     fn generations(&self) -> Vec<u64> {
@@ -1049,7 +1128,7 @@ mod tests {
     fn the_controller_reports_whether_the_held_arrangement_still_matches() {
         let mut controller = Controller::new(FakeEngine::default());
         assert!(!controller.arrangement_matches(Some(&geo(500.0))));
-        controller.hold(hold_of(&[OWN]), geo(500.0));
+        controller.hold(hold_of(&[OWN]), geo(500.0), now());
         assert!(controller.arrangement_matches(Some(&geo(500.0))));
         let other = with_external(bar(-1920.0, 0.0, 1920.0));
         assert!(!controller.arrangement_matches(Some(&other)));
@@ -1105,13 +1184,22 @@ mod tests {
     }
 
     #[derive(Debug, Default)]
+    #[allow(clippy::struct_excessive_bools)]
     struct FakeEngine {
         unavailable: bool,
         fail_activate: bool,
         fail_release: bool,
+        fail_persist: bool,
         active: Vec<u64>,
         released: Vec<u64>,
         activations: Vec<(u64, Hold)>,
+        marker: bool,
+        /// Whether the marker was written before each activation.
+        marked_before_activation: Vec<bool>,
+    }
+
+    fn now() -> Instant {
+        Instant::now()
     }
 
     impl VisibilityEngine for FakeEngine {
@@ -1122,18 +1210,26 @@ mod tests {
             if self.fail_activate {
                 return Err(EngineError::Rejected);
             }
+            self.marked_before_activation.push(self.marker);
             self.active.push(generation);
             self.activations.push((generation, hold.clone()));
             Ok(())
         }
         fn release(&mut self, generation: u64) -> Result<(), EngineError> {
-            self.active.retain(|active| *active != generation);
             self.released.push(generation);
             if self.fail_release {
-                Err(EngineError::Failed)
-            } else {
-                Ok(())
+                // macOS was not told: the restriction stays active.
+                return Err(EngineError::Failed);
             }
+            self.active.retain(|active| *active != generation);
+            Ok(())
+        }
+        fn persist(&mut self, holding: bool) -> Result<(), EngineError> {
+            if self.fail_persist {
+                return Err(EngineError::Persist);
+            }
+            self.marker = holding;
+            Ok(())
         }
     }
 
@@ -1148,13 +1244,13 @@ mod tests {
     fn hold_then_result_then_release() {
         let mut controller = Controller::new(FakeEngine::default());
         assert_eq!(
-            controller.hold(hold_of(&[OWN]), geo(500.0)),
+            controller.hold(hold_of(&[OWN]), geo(500.0), now()),
             Outcome::Pending
         );
         assert!(controller.is_holding());
         assert_eq!(controller.on_result(1, Ok(())), Outcome::Held);
         assert_eq!(
-            controller.hold(hold_of(&[OWN]), geo(500.0)),
+            controller.hold(hold_of(&[OWN]), geo(500.0), now()),
             Outcome::Unchanged
         );
         assert_eq!(controller.release(), Outcome::Released);
@@ -1170,7 +1266,7 @@ mod tests {
             ..FakeEngine::default()
         });
         assert_eq!(
-            controller.hold(hold_of(&[OWN]), geo(500.0)),
+            controller.hold(hold_of(&[OWN]), geo(500.0), now()),
             Outcome::FailedOpen(EngineError::Unavailable)
         );
         assert!(!controller.is_holding());
@@ -1184,7 +1280,7 @@ mod tests {
             ..FakeEngine::default()
         });
         assert_eq!(
-            controller.hold(hold_of(&[OWN]), geo(500.0)),
+            controller.hold(hold_of(&[OWN]), geo(500.0), now()),
             Outcome::FailedOpen(EngineError::Rejected)
         );
         assert!(!controller.is_holding());
@@ -1193,7 +1289,7 @@ mod tests {
     #[test]
     fn asynchronous_error_fails_open() {
         let mut controller = Controller::new(FakeEngine::default());
-        controller.hold(hold_of(&[OWN]), geo(500.0));
+        controller.hold(hold_of(&[OWN]), geo(500.0), now());
         assert_eq!(
             controller.on_result(1, Err(EngineError::Failed)),
             Outcome::FailedOpen(EngineError::Failed)
@@ -1203,24 +1299,122 @@ mod tests {
     }
 
     #[test]
-    fn release_error_is_reported_and_still_ends_released() {
+    fn a_failed_release_keeps_the_restriction_and_the_marker_until_confirmed() {
         let mut controller = Controller::new(FakeEngine {
             fail_release: true,
             ..FakeEngine::default()
         });
-        controller.hold(hold_of(&[OWN]), geo(500.0));
+        controller.hold(hold_of(&[OWN]), geo(500.0), now());
         controller.on_result(1, Ok(()));
         assert_eq!(
             controller.release(),
-            Outcome::FailedOpen(EngineError::Failed)
+            Outcome::ReleaseFailed(EngineError::Failed)
+        );
+        assert!(controller.is_holding());
+        assert!(controller.engine().marker);
+        assert_eq!(controller.engine().active, [1]);
+        // Still failing: nothing changes.
+        assert_eq!(controller.tick(now()), Outcome::Unchanged);
+        assert!(controller.engine().marker);
+        // The retry on the next tick succeeds.
+        controller.engine.fail_release = false;
+        assert_eq!(controller.tick(now()), Outcome::Released);
+        assert!(!controller.is_holding());
+        assert!(!controller.engine().marker);
+        assert_eq!(controller.engine().active.len(), 0);
+    }
+
+    #[test]
+    fn a_failure_that_cannot_release_keeps_the_marker() {
+        let mut controller = Controller::new(FakeEngine::default());
+        controller.hold(hold_of(&[OWN]), geo(500.0), now());
+        controller.engine.fail_release = true;
+        assert_eq!(
+            controller.on_result(1, Err(EngineError::Failed)),
+            Outcome::ReleaseFailed(EngineError::Failed)
+        );
+        assert!(controller.is_holding());
+        assert!(controller.engine().marker);
+    }
+
+    #[test]
+    fn the_marker_is_written_before_activating_and_cleared_after_release() {
+        let mut controller = Controller::new(FakeEngine::default());
+        controller.hold(hold_of(&[OWN]), geo(500.0), now());
+        assert_eq!(controller.engine().marked_before_activation, [true]);
+        controller.on_result(1, Ok(()));
+        assert!(controller.engine().marker);
+        assert_eq!(controller.release(), Outcome::Released);
+        assert!(!controller.engine().marker);
+    }
+
+    #[test]
+    fn a_refused_marker_write_never_activates() {
+        let mut controller = Controller::new(FakeEngine {
+            fail_persist: true,
+            ..FakeEngine::default()
+        });
+        assert_eq!(
+            controller.hold(hold_of(&[OWN]), geo(500.0), now()),
+            Outcome::FailedOpen(EngineError::Persist)
+        );
+        assert_eq!(controller.engine().activations.len(), 0);
+        assert!(!controller.is_holding());
+    }
+
+    #[test]
+    fn a_missing_callback_fails_open_after_the_deadline() {
+        let start = now();
+        let mut controller = Controller::new(FakeEngine::default());
+        controller.hold(hold_of(&[OWN]), geo(500.0), start);
+        assert_eq!(
+            controller.tick(start + Duration::from_secs(1)),
+            Outcome::Unchanged
+        );
+        assert_eq!(
+            controller.tick(start + ACTIVATION_DEADLINE),
+            Outcome::FailedOpen(EngineError::Timeout)
         );
         assert!(!controller.is_holding());
+        assert_eq!(controller.engine().active.len(), 0);
+        assert!(!controller.engine().marker);
+        // A callback that arrives after all is released at once.
+        assert_eq!(controller.on_result(1, Ok(())), Outcome::Unchanged);
+        assert!(controller.engine().released.contains(&1));
+    }
+
+    #[test]
+    fn a_swap_without_callback_releases_the_previous_hold_too() {
+        let start = now();
+        let mut controller = Controller::new(FakeEngine::default());
+        controller.hold(hold_of(&[OWN]), geo(500.0), start);
+        controller.on_result(1, Ok(()));
+        controller.reapply(start);
+        assert_eq!(controller.engine().active, [1, 2]);
+        assert_eq!(
+            controller.tick(start + ACTIVATION_DEADLINE),
+            Outcome::FailedOpen(EngineError::Timeout)
+        );
+        assert_eq!(controller.engine().active.len(), 0);
+    }
+
+    #[test]
+    fn a_held_restriction_has_no_deadline() {
+        let start = now();
+        let mut controller = Controller::new(FakeEngine::default());
+        controller.hold(hold_of(&[OWN]), geo(500.0), start);
+        controller.on_result(1, Ok(()));
+        assert_eq!(
+            controller.tick(start + ACTIVATION_DEADLINE * 10),
+            Outcome::Unchanged
+        );
+        assert!(controller.is_holding());
     }
 
     #[test]
     fn a_late_success_after_expanding_is_released_at_once() {
         let mut controller = Controller::new(FakeEngine::default());
-        controller.hold(hold_of(&[OWN]), geo(500.0));
+        controller.hold(hold_of(&[OWN]), geo(500.0), now());
         assert_eq!(controller.release(), Outcome::Released);
         assert_eq!(controller.on_result(1, Ok(())), Outcome::Unchanged);
         assert!(!controller.is_holding());
@@ -1230,9 +1424,9 @@ mod tests {
     #[test]
     fn a_newer_wish_supersedes_a_pending_one() {
         let mut controller = Controller::new(FakeEngine::default());
-        controller.hold(hold_of(&[OWN]), geo(500.0));
+        controller.hold(hold_of(&[OWN]), geo(500.0), now());
         assert_eq!(
-            controller.hold(hold_of(&["com.example.a", OWN]), geo(500.0)),
+            controller.hold(hold_of(&["com.example.a", OWN]), geo(500.0), now()),
             Outcome::Pending
         );
         assert_eq!(controller.engine().released, [1]);
@@ -1244,10 +1438,10 @@ mod tests {
     #[test]
     fn reapply_swaps_restrictions_after_the_new_one_lands() {
         let mut controller = Controller::new(FakeEngine::default());
-        assert_eq!(controller.reapply(), Outcome::Unchanged);
-        controller.hold(hold_of(&[OWN]), geo(500.0));
+        assert_eq!(controller.reapply(now()), Outcome::Unchanged);
+        controller.hold(hold_of(&[OWN]), geo(500.0), now());
         controller.on_result(1, Ok(()));
-        assert_eq!(controller.reapply(), Outcome::Pending);
+        assert_eq!(controller.reapply(now()), Outcome::Pending);
         // The old restriction stays until the new one is active: no flash of hidden icons.
         assert_eq!(controller.engine().active, [1, 2]);
         assert_eq!(controller.on_result(2, Ok(())), Outcome::Held);
@@ -1258,9 +1452,9 @@ mod tests {
     #[test]
     fn a_failed_reapply_releases_the_old_restriction_too() {
         let mut controller = Controller::new(FakeEngine::default());
-        controller.hold(hold_of(&[OWN]), geo(500.0));
+        controller.hold(hold_of(&[OWN]), geo(500.0), now());
         controller.on_result(1, Ok(()));
-        controller.reapply();
+        controller.reapply(now());
         assert_eq!(
             controller.on_result(2, Err(EngineError::Failed)),
             Outcome::FailedOpen(EngineError::Failed)
@@ -1271,7 +1465,7 @@ mod tests {
     #[test]
     fn a_stale_error_changes_nothing() {
         let mut controller = Controller::new(FakeEngine::default());
-        controller.hold(hold_of(&[OWN]), geo(500.0));
+        controller.hold(hold_of(&[OWN]), geo(500.0), now());
         controller.on_result(1, Ok(()));
         assert_eq!(
             controller.on_result(7, Err(EngineError::Failed)),

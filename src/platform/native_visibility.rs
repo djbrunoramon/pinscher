@@ -13,6 +13,7 @@
 //! No decisions here: `core::native_visibility` decides what to hold and when.
 
 use crate::core::native_visibility::{EngineError, Hold, VisibilityEngine};
+use crate::platform::native_marker;
 use block2::RcBlock;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Sel};
@@ -142,20 +143,27 @@ impl VisibilityEngine for NativeEngine {
     }
 
     fn release(&mut self, generation: u64) -> Result<(), EngineError> {
-        let Some(assertion) = self.assertions.remove(&generation) else {
+        let Some(assertion) = self.assertions.get(&generation) else {
             return Ok(());
         };
         // SAFETY: `respondsToSelector:` is NSObject API and takes a selector.
         let responds: bool =
-            unsafe { msg_send![&*assertion, respondsToSelector: invalidate_selector()] };
+            unsafe { msg_send![&**assertion, respondsToSelector: invalidate_selector()] };
         if !responds {
+            // Keep the assertion: dropping it would lose the only handle that can release it.
             return Err(EngineError::Unavailable);
         }
-        // SAFETY: the object responds to `invalidate`, which takes no arguments.
+        // SAFETY: the object responds to `invalidate`, whose signature (no arguments, void) was
+        // checked in `classes`.
         unsafe {
-            let _: () = msg_send![&*assertion, invalidate];
+            let _: () = msg_send![&**assertion, invalidate];
         }
+        self.assertions.remove(&generation);
         Ok(())
+    }
+
+    fn persist(&mut self, holding: bool) -> Result<(), EngineError> {
+        native_marker::set(holding).map_err(|_| EngineError::Persist)
     }
 }
 
