@@ -1,6 +1,6 @@
 //! Application delegate: owns the platform adapters and wires user actions to `core`.
 
-use crate::core::bar::{Action, Bar, Blocked};
+use crate::core::bar::{Action, Bar, Blocked, Divider, Visibility};
 use crate::core::config::{Config, SavedItem, Section};
 use crate::core::l10n::{Lang, Text};
 use crate::core::layout::{self, Dividers, MenuBarItem, unique_item};
@@ -15,14 +15,15 @@ use crate::platform::status_bar::StatusBar;
 use crate::platform::{capture::CaptureCache, events::Drag, secondary_bar::SecondaryBar};
 use crate::platform::{language, login_item, paths, timer::Timer};
 use block2::RcBlock;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSButton, NSEvent,
     NSEventMask, NSEventModifierFlags, NSEventType, NSPopUpButton, NSStepper, NSWindowDelegate,
+    NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
 };
-use objc2_foundation::{NSNotification, NSNumber, NSObject, NSObjectProtocol};
+use objc2_foundation::{NSNotification, NSNumber, NSObject, NSObjectProtocol, NSOperationQueue};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 use std::ptr::NonNull;
@@ -34,6 +35,7 @@ pub struct Ivars {
     config_path: OnceCell<Option<PathBuf>>,
     config: RefCell<Config>,
     status_bar: OnceCell<StatusBar>,
+    space_observer: OnceCell<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     hotkey: RefCell<Option<Hotkey>>,
     settings: OnceCell<SettingsWindow>,
     recording_shortcut: Cell<bool>,
@@ -109,6 +111,26 @@ define_class!(
                 tracing::debug!(count = items.len(), "menu bar items");
             }
             let _ = self.ivars().status_bar.set(status_bar);
+            let center = NSWorkspace::sharedWorkspace().notificationCenter();
+            let delegate = Weak::new(self);
+            let callback = RcBlock::new(move |_: NonNull<NSNotification>| {
+                if MainThreadMarker::new().is_some()
+                    && let Some(delegate) = delegate.load()
+                {
+                    delegate.revalidate_geometry();
+                }
+            });
+            // SAFETY: The center copies the block and delivers it on the main queue.
+            // Only that queue loads the weak AppDelegate and calls its AppKit methods.
+            let observer = unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSWorkspaceActiveSpaceDidChangeNotification),
+                    None,
+                    Some(&NSOperationQueue::mainQueue()),
+                    &callback,
+                )
+            };
+            let _ = self.ivars().space_observer.set(observer);
             self.configure_always_hidden();
             self.configure_advanced_timer();
 
@@ -119,6 +141,20 @@ define_class!(
             self.apply_shortcut();
             self.schedule_startup_collapse();
             tracing::info!("launched");
+        }
+        #[unsafe(method(applicationDidChangeScreenParameters:))]
+        fn display_configuration_changed(&self, _notification: &NSNotification) {
+            self.revalidate_geometry();
+        }
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _notification: &NSNotification) {
+            if let Some(observer) = self.ivars().space_observer.get() {
+                let observer: &ProtocolObject<dyn NSObjectProtocol> = observer;
+                // SAFETY: This is the token returned by this workspace notification center.
+                unsafe {
+                    NSWorkspace::sharedWorkspace().notificationCenter().removeObserver(observer.as_ref());
+                }
+            }
         }
     }
 
@@ -140,16 +176,22 @@ define_class!(
             tracing::debug!(?layout, ?action, "auto-hide timer fired");
             match action {
                 Action::Apply(visibility) => {
-                    status_bar.apply(mtm, visibility);
-                    self.refresh_dividers();
-                    if visibility == crate::core::bar::Visibility::Collapsed {
+                    if self.apply_bar_visibility(status_bar, visibility)
+                        && visibility == Visibility::Collapsed
+                    {
                         self.ivars().timer.borrow_mut().cancel();
                         self.ivars().startup_collapse.set(false);
                     }
                 }
                 Action::Blocked(blocked) => {
                     tracing::debug!(?blocked, "auto-hide collapse blocked");
-                    self.retry_startup_collapse();
+                    if self.retry_startup_collapse() {
+                        // Keep both sections expanded while the status items are settling.
+                        status_bar.apply(mtm, None);
+                        let _ = status_bar.apply_always_hidden(mtm, false);
+                    } else {
+                        self.recover_geometry(status_bar, blocked);
+                    }
                 }
                 Action::None => self.ivars().startup_collapse.set(false),
             }
@@ -449,9 +491,10 @@ impl AppDelegate {
         match action {
             Action::Apply(visibility) => {
                 self.ivars().warnings.borrow_mut().clear();
-                status_bar.apply(mtm, visibility);
-                self.refresh_dividers();
-                if visibility == crate::core::bar::Visibility::Expanded {
+                if !self.apply_bar_visibility(status_bar, visibility) {
+                    return;
+                }
+                if visibility == Visibility::Expanded {
                     if let Some(request) = self.ivars().bar.borrow().pending_collapse() {
                         self.ivars().timer.borrow_mut().schedule_once(
                             request.after,
@@ -464,12 +507,11 @@ impl AppDelegate {
                 }
             }
             Action::Blocked(Blocked::SeparatorRightOfIcon) => {
+                self.recover_geometry(status_bar, Blocked::SeparatorRightOfIcon);
                 self.set_warning(Text::WarningSeparatorOrder);
                 self.show_menu();
             }
-            Action::Blocked(Blocked::LayoutUnknown) => {
-                tracing::warn!("toggle ignored: status item positions unknown");
-            }
+            Action::Blocked(reason) => self.recover_geometry(status_bar, reason),
             Action::None => {}
         }
     }
@@ -490,29 +532,68 @@ impl AppDelegate {
         self.refresh_dividers();
     }
 
-    fn refresh_dividers(&self) {
-        let Some(status_bar) = self.ivars().status_bar.get() else {
+    /// Applies every normal visibility transition through the same geometry check.
+    fn apply_bar_visibility(&self, status: &StatusBar, visibility: Visibility) -> bool {
+        let mtm = self.mtm();
+        if visibility == Visibility::Collapsed {
+            match status.collapse_length(mtm) {
+                Ok(length) => {
+                    // Items left of the optional divider are also left of the normal one.
+                    // Reserve room for one spacer at a time.
+                    let _ = status.apply_always_hidden(mtm, false);
+                    status.apply(mtm, Some(length));
+                }
+                Err(reason) => {
+                    self.recover_geometry(status, reason);
+                    return false;
+                }
+            }
+        } else {
+            status.apply(mtm, None);
+            self.refresh_dividers();
+        }
+        self.ivars().bar.borrow().visibility() == visibility
+    }
+
+    fn recover_geometry(&self, status: &StatusBar, reason: Blocked) {
+        status.log_recovery(self.mtm(), reason);
+        self.ivars().bar.borrow_mut().recover_expanded();
+        self.ivars().timer.borrow_mut().cancel();
+        self.ivars().startup_collapse.set(false);
+        status.apply(self.mtm(), None);
+        let _ = status.apply_always_hidden(self.mtm(), false);
+    }
+
+    fn revalidate_geometry(&self) {
+        let Some(status) = self.ivars().status_bar.get() else {
             return;
         };
-        let state =
-            status_bar
-                .always_hidden_x(self.mtm())
-                .map_or(crate::core::bar::Divider::Thin, |x| {
-                    self.ivars()
-                        .bar
-                        .borrow()
-                        .always_hidden_divider(status_bar.layout(self.mtm()), x)
-                });
-        status_bar.apply_always_hidden(self.mtm(), state);
+        let visibility = self.ivars().bar.borrow().visibility();
+        self.apply_bar_visibility(status, visibility);
+    }
+
+    fn refresh_dividers(&self) {
+        let Some(status) = self.ivars().status_bar.get() else {
+            return;
+        };
+        let mtm = self.mtm();
+        let collapsed = status.always_hidden_local_x(mtm).is_some_and(|x| {
+            let bar = self.ivars().bar.borrow();
+            !self.ivars().startup_collapse.get()
+                && bar.visibility() == Visibility::Expanded
+                && bar.always_hidden_divider(status.layout(mtm), x) == Divider::Collapsed
+        });
+        if let Err(reason) = status.apply_always_hidden(mtm, collapsed) {
+            self.recover_geometry(status, reason);
+        }
     }
 
     fn reveal_icons(&self) {
         let action = self.ivars().bar.borrow_mut().reveal_all();
         if let Action::Apply(visibility) = action {
             if let Some(status_bar) = self.ivars().status_bar.get() {
-                status_bar.apply(self.mtm(), visibility);
+                self.apply_bar_visibility(status_bar, visibility);
             }
-            self.refresh_dividers();
             if let Some(request) = self.ivars().bar.borrow().pending_collapse() {
                 self.ivars().timer.borrow_mut().schedule_once(
                     request.after,
@@ -549,8 +630,9 @@ impl AppDelegate {
 
     fn dividers(&self) -> Option<Dividers> {
         let status = self.ivars().status_bar.get()?;
+        status.layout(self.mtm())?;
         Some(Dividers {
-            separator_x: status.layout(self.mtm())?.separator_x,
+            separator_x: status.separator_x(self.mtm())?,
             always_hidden_x: status.always_hidden_x(self.mtm()),
         })
     }
@@ -679,8 +761,12 @@ impl AppDelegate {
                 .bar
                 .borrow_mut()
                 .collapse(status.layout(self.mtm()));
-            if let Action::Apply(visibility) = action {
-                status.apply(self.mtm(), visibility);
+            match action {
+                Action::Apply(visibility) => {
+                    self.apply_bar_visibility(status, visibility);
+                }
+                Action::Blocked(reason) => self.recover_geometry(status, reason),
+                Action::None => {}
             }
         }
         self.refresh_dividers();
@@ -810,13 +896,23 @@ impl AppDelegate {
         };
         self.ivars().secondary_timer.borrow_mut().cancel();
         if let Some(status) = self.ivars().status_bar.get() {
+            let layout = status.layout(self.mtm());
             let action = self
                 .ivars()
                 .bar
                 .borrow_mut()
-                .finish_temporary_reveal(previous, status.layout(self.mtm()));
+                .finish_temporary_reveal(previous, layout);
             if let Action::Apply(visibility) = action {
-                status.apply(self.mtm(), visibility);
+                if previous == Visibility::Collapsed && visibility == Visibility::Expanded {
+                    let reason = if layout.is_none() {
+                        Blocked::LayoutUnknown
+                    } else {
+                        Blocked::SeparatorRightOfIcon
+                    };
+                    self.recover_geometry(status, reason);
+                } else {
+                    self.apply_bar_visibility(status, visibility);
+                }
             }
         }
         self.refresh_dividers();
@@ -1051,15 +1147,14 @@ impl AppDelegate {
 
     /// The first collapse can fail while macOS is still placing the status items after login;
     /// try again shortly. Does nothing once the user has taken over.
-    fn retry_startup_collapse(&self) {
+    fn retry_startup_collapse(&self) -> bool {
         if !self.ivars().startup_collapse.get() {
-            return;
+            return false;
         }
         let attempt = self.ivars().startup_attempts.get();
         let Some(after) = crate::core::bar::startup_retry(attempt) else {
             tracing::info!("startup collapse gave up");
-            self.ivars().startup_collapse.set(false);
-            return;
+            return false;
         };
         self.ivars().startup_attempts.set(attempt + 1);
         let generation = self.ivars().bar.borrow().startup_collapse(after).generation;
@@ -1067,6 +1162,7 @@ impl AppDelegate {
             .timer
             .borrow_mut()
             .schedule_once(after, generation, self.as_target());
+        true
     }
 
     fn apply_auto_hide(&self) {
