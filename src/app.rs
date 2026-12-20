@@ -553,14 +553,11 @@ impl AppDelegate {
         if let Some(status_bar) = self.ivars().status_bar.get() {
             status_bar.set_always_hidden(self.mtm(), self.lang(), enabled);
         }
-        if enabled {
-            self.ivars()
-                .divider_timer
-                .borrow_mut()
-                .observe_layout(self.as_target(), sel!(refreshDividers:));
-        } else {
-            self.ivars().divider_timer.borrow_mut().cancel();
-        }
+        // Also watches the macOS overflow while collapsed, with or without the optional divider.
+        self.ivars()
+            .divider_timer
+            .borrow_mut()
+            .observe_layout(self.as_target(), sel!(refreshDividers:));
         self.refresh_dividers();
     }
 
@@ -597,6 +594,9 @@ impl AppDelegate {
         if reason == Blocked::NoSafeLength && self.native_needs_accessibility() {
             self.set_warning(Text::WarningNativeNeedsAccessibility);
         }
+        if reason == Blocked::SystemOverflow {
+            self.set_warning(Text::WarningSystemOverflow);
+        }
         self.ivars().bar.borrow_mut().recover_expanded();
         self.ivars().timer.borrow_mut().cancel();
         self.ivars().startup_collapse.set(false);
@@ -621,6 +621,14 @@ impl AppDelegate {
         };
         let mtm = self.mtm();
         let native = self.native_mode_active();
+        if !native
+            && self.ivars().bar.borrow().visibility() == Visibility::Collapsed
+            && status.in_system_overflow(mtm)
+        {
+            // The open macOS overflow shows the hidden icons next to the app menus.
+            self.recover_geometry(status, Blocked::SystemOverflow);
+            return;
+        }
         let collapsed = status.always_hidden_local_x(mtm).is_some_and(|x| {
             let bar = self.ivars().bar.borrow();
             !native

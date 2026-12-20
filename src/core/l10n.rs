@@ -97,6 +97,7 @@ pub enum Text {
     WarningNativeUnreadableApp,
     WarningNativeAppOutsideApplications,
     WarningNativeAmbiguousAppCopy,
+    WarningSystemOverflow,
 }
 
 /// Returns the translation of `text` in `lang`.
@@ -209,6 +210,9 @@ fn en(text: Text) -> &'static str {
         }
         Text::WarningNativeNeedsAccessibility => {
             "To hide icons on every display, allow Accessibility in Settings."
+        }
+        Text::WarningSystemOverflow => {
+            "The macOS menu of hidden icons (») is open and was showing them next to the app menus, so every icon is shown. Close it to hide icons again."
         }
         Text::WarningNativeReleaseFailed => {
             "macOS did not confirm that hidden icons were shown again. Pinscher keeps trying; quit Pinscher to show them for sure."
@@ -338,6 +342,9 @@ fn pt_br(text: Text) -> &'static str {
         }
         Text::WarningNativeNeedsAccessibility => {
             "Para ocultar ícones em todas as telas, permita a Acessibilidade nos Ajustes."
+        }
+        Text::WarningSystemOverflow => {
+            "O menu de ícones ocultos do macOS (») está aberto e os mostrava ao lado dos menus dos apps, por isso todos os ícones aparecem. Feche-o para ocultar de novo."
         }
         Text::WarningNativeReleaseFailed => {
             "O macOS não confirmou que os ícones ocultos voltaram. O Pinscher continua tentando; encerre o Pinscher para mostrá-los com certeza."

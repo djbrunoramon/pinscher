@@ -76,6 +76,26 @@ pub fn same_screen_layout(icon: ItemPosition, separator: ItemPosition) -> Option
     })
 }
 
+/// Whether macOS has moved one of our items into its own overflow, which is open.
+///
+/// macOS 27 does not push status items that lack room off screen: it moves them into its own
+/// overflow ("Show Hidden Menu Bar Items"). While that overflow is open, it lays them out in the
+/// segment left of the notch, next to the app menus, including a collapsed separator with its
+/// full width. Collapsing then moves the hidden icons to the left of the screen instead of hiding
+/// them. Only a notched screen has that segment; elsewhere this stays `false`.
+#[must_use]
+pub fn in_system_overflow(item: ItemPosition, width: f64) -> bool {
+    let screen = item.screen;
+    let right = item.x + width;
+    width.is_finite()
+        && width > 0.0
+        && right.is_finite()
+        && screen.usable_left.is_finite()
+        && screen.usable_left > screen.x
+        && item.x >= screen.x
+        && right <= screen.usable_left
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct BarSpace {
     pub screen: Screen,
@@ -136,6 +156,8 @@ pub enum Blocked {
     LayoutUnknown,
     /// The affected bars have no verified room to grow the separator.
     NoSafeLength,
+    /// The macOS overflow is open and shows our items next to the app menus.
+    SystemOverflow,
 }
 
 /// What the platform layer must do after a request.
@@ -448,6 +470,42 @@ mod tests {
         usable_left: -2560.0,
         scale: 1.0,
     };
+
+    /// Notched 2056 pt display measured on macOS 27.0.1: the right segment starts at 1138 pt.
+    const NOTCHED: Screen = Screen {
+        number: 3,
+        x: 0.0,
+        y: 0.0,
+        width: Some(2056.0),
+        usable_left: 1138.0,
+        scale: 2.0,
+    };
+
+    #[test]
+    fn system_overflow_is_seen_only_when_an_item_sits_left_of_the_notch() {
+        let at = |screen, x| ItemPosition { screen, x };
+        // Overflow open: the collapsed separator and the optional divider were laid out next to
+        // the app menus.
+        assert!(in_system_overflow(at(NOTCHED, 403.0), 488.0));
+        assert!(in_system_overflow(at(NOTCHED, 823.0), 31.5));
+        // Overflow closed: the collapsed separator starts under the notch and ends on the right.
+        assert!(!in_system_overflow(at(NOTCHED, 1121.0), 488.0));
+        assert!(!in_system_overflow(at(NOTCHED, 1593.0), 31.5));
+        // A screen without a notch has no left segment to tell apart.
+        assert!(!in_system_overflow(at(INTERNAL, 403.0), 488.0));
+        // A notched screen to the left of the main one keeps its own coordinates.
+        let left = Screen {
+            x: -2056.0,
+            usable_left: -918.0,
+            ..NOTCHED
+        };
+        assert!(in_system_overflow(at(left, -1653.0), 488.0));
+        assert!(!in_system_overflow(at(left, -935.0), 488.0));
+        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+            assert!(!in_system_overflow(at(NOTCHED, 403.0), bad));
+            assert!(!in_system_overflow(at(NOTCHED, bad), 31.5));
+        }
+    }
 
     #[test]
     fn collapse_length_respects_every_affected_screen_in_points() {

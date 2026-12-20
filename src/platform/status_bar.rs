@@ -3,7 +3,8 @@
 //! Holds no decisions: `core::bar` decides, this module only reads positions and applies state.
 
 use crate::core::bar::{
-    BarSpace, Blocked, ItemPosition, Layout, Screen, safe_collapsed_length, same_screen_layout,
+    BarSpace, Blocked, ItemPosition, Layout, Screen, in_system_overflow, safe_collapsed_length,
+    same_screen_layout,
 };
 use crate::core::l10n::{Lang, Text, text};
 use objc2::MainThreadMarker;
@@ -95,6 +96,9 @@ impl StatusBar {
         let icon = item_position(&self.icon, mtm);
         let separator = item_position(divider, mtm);
         let result = (|| {
+            if self.in_system_overflow(mtm) {
+                return Err(Blocked::SystemOverflow);
+            }
             let icon = icon.ok_or(Blocked::LayoutUnknown)?;
             let separator = separator.ok_or(Blocked::LayoutUnknown)?;
             let layout = same_screen_layout(icon, separator).ok_or(Blocked::LayoutUnknown)?;
@@ -147,6 +151,26 @@ impl StatusBar {
             "separator geometry",
         );
         result
+    }
+
+    /// Whether the open macOS overflow is showing one of our items next to the app menus.
+    #[must_use]
+    pub fn in_system_overflow(&self, mtm: MainThreadMarker) -> bool {
+        let always_hidden = self.always_hidden.borrow();
+        [
+            Some(&self.icon),
+            Some(&self.separator),
+            always_hidden.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|item| {
+            item_position(item, mtm)
+                .zip(item_window(item, mtm))
+                .is_some_and(|(position, window)| {
+                    in_system_overflow(position, window.frame().size.width)
+                })
+        })
     }
 
     pub fn log_recovery(&self, mtm: MainThreadMarker, reason: Blocked) {
