@@ -80,6 +80,24 @@ pub enum Text {
     SettingsSecondaryBar,
     SettingsAccessibilityMissing,
     SettingsOpenSystemSettings,
+    SettingsNativeHiding,
+    SettingsNativeExplanation,
+    NativeStatusActive,
+    NativeStatusUnsupportedOs,
+    NativeStatusEngineUnavailable,
+    NativeStatusOutsideApplications,
+    NativeStatusBlocked,
+    NativeStatusAccessibilityMissing,
+    WarningNativeFailed,
+    WarningNativeUnnamedItem,
+    WarningNativeSplitApps,
+    WarningNativeAccessibilityRevoked,
+    WarningNativeNeedsAccessibility,
+    WarningNativeReleaseFailed,
+    WarningNativeUnreadableApp,
+    WarningNativeAppOutsideApplications,
+    WarningNativeAmbiguousAppCopy,
+    WarningSystemOverflow,
 }
 
 /// Returns the translation of `text` in `lang`.
@@ -91,6 +109,7 @@ pub fn text(lang: Lang, text: Text) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "one arm per text")]
 fn en(text: Text) -> &'static str {
     match text {
         Text::SettingsLayout => "Layout",
@@ -159,9 +178,58 @@ fn en(text: Text) -> &'static str {
             "Pinscher needs Accessibility permission for this feature."
         }
         Text::SettingsOpenSystemSettings => "Open System Settings",
+        Text::SettingsNativeHiding => "Hide apps natively on macOS 27 (every display)",
+        Text::SettingsNativeExplanation => {
+            "Off unless you turn it on. Read this first: while icons are hidden, the name of the app using the camera or microphone may not show next to the colored dot (not yet checked on every Mac), and clicking the clock may not open Notification Center; expanding shows both again. macOS removes the apps left of the separator from every menu bar, whatever the display width. This uses a private macOS interface (the approach of the open-source Hidden Bar, not a documented Apple API) and Accessibility to read which apps are on each side. Hiding is per app: all icons of an app hide or show together. Apps that stay visible must be in the Applications folder. If anything fails, every icon is shown and the separator is used."
+        }
+        Text::NativeStatusActive => "Native hiding is on.",
+        Text::NativeStatusUnsupportedOs => "Native hiding needs macOS 27. The separator is used.",
+        Text::NativeStatusEngineUnavailable => {
+            "This macOS build does not offer native hiding. The separator is used."
+        }
+        Text::NativeStatusOutsideApplications => {
+            "Native hiding needs Pinscher in the Applications folder, with no other copy installed. The separator is used until then."
+        }
+        Text::NativeStatusBlocked => {
+            "Native hiding stopped after a failure and stays off until Pinscher restarts. The separator is used."
+        }
+        Text::NativeStatusAccessibilityMissing => {
+            "Allow Accessibility to hide natively. The separator is used until then."
+        }
+        Text::WarningNativeFailed => {
+            "Native hiding failed, so every icon is shown. The separator is used until Pinscher restarts."
+        }
+        Text::WarningNativeUnnamedItem => {
+            "An icon right of the separator cannot be kept visible natively. Move it left of the separator, or turn off native hiding in Settings."
+        }
+        Text::WarningNativeSplitApps => {
+            "Some apps have icons on both sides. macOS hides an app's icons together, so they stay visible."
+        }
+        Text::WarningNativeAccessibilityRevoked => {
+            "Accessibility was turned off, so every icon is shown."
+        }
+        Text::WarningNativeNeedsAccessibility => {
+            "To hide icons on every display, allow Accessibility in Settings."
+        }
+        Text::WarningSystemOverflow => {
+            "The macOS menu of hidden icons (») is open and was showing them next to the app menus, so every icon is shown. Close it to hide icons again."
+        }
+        Text::WarningNativeReleaseFailed => {
+            "macOS did not confirm that hidden icons were shown again. Pinscher keeps trying; quit Pinscher to show them for sure."
+        }
+        Text::WarningNativeUnreadableApp => {
+            "An app did not answer and cannot be named, so nothing was hidden natively. Try again in a moment, or turn off native hiding in Settings."
+        }
+        Text::WarningNativeAppOutsideApplications => {
+            "An app that should stay visible runs outside the Applications folder, where macOS would hide it anyway, so nothing was hidden natively. Move it to Applications or left of the separator."
+        }
+        Text::WarningNativeAmbiguousAppCopy => {
+            "An app that should stay visible has more than one copy, or runs from a copy other than the one macOS knows, so nothing was hidden natively. Keep a single copy in Applications."
+        }
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "one arm per text")]
 fn pt_br(text: Text) -> &'static str {
     match text {
         Text::SettingsLayout => "Layout",
@@ -240,6 +308,56 @@ fn pt_br(text: Text) -> &'static str {
             "O Pinscher precisa da permissão de Acessibilidade para este recurso."
         }
         Text::SettingsOpenSystemSettings => "Abrir Ajustes do Sistema",
+        Text::SettingsNativeHiding => "Ocultar apps de forma nativa no macOS 27 (todas as telas)",
+        Text::SettingsNativeExplanation => {
+            "Desligado até você ligar. Leia antes: com ícones ocultos, o nome do app que usa câmera ou microfone pode não aparecer ao lado do ponto colorido (ainda não verificado em todo Mac), e o clique no relógio pode não abrir a Central de Notificações; expandir devolve os dois. O macOS retira de todas as barras de menus os apps à esquerda do separador, seja qual for a largura da tela. Isso usa uma interface privada do macOS (a técnica do Hidden Bar, projeto aberto, e não uma API documentada pela Apple) e a Acessibilidade para ler em que lado fica cada app. A ocultação é por app: todos os ícones de um app são ocultados ou mostrados juntos. Os apps que ficam visíveis precisam estar na pasta Aplicativos. Se algo falhar, todos os ícones aparecem e o separador é usado."
+        }
+        Text::NativeStatusActive => "A ocultação nativa está ativa.",
+        Text::NativeStatusUnsupportedOs => {
+            "A ocultação nativa precisa do macOS 27. O separador é usado."
+        }
+        Text::NativeStatusEngineUnavailable => {
+            "Esta versão do macOS não oferece a ocultação nativa. O separador é usado."
+        }
+        Text::NativeStatusOutsideApplications => {
+            "A ocultação nativa precisa do Pinscher na pasta Aplicativos, sem outra cópia instalada. Até lá, o separador é usado."
+        }
+        Text::NativeStatusBlocked => {
+            "A ocultação nativa parou após uma falha e fica desligada até o Pinscher reabrir. O separador é usado."
+        }
+        Text::NativeStatusAccessibilityMissing => {
+            "Permita a Acessibilidade para ocultar de forma nativa. Até lá, o separador é usado."
+        }
+        Text::WarningNativeFailed => {
+            "A ocultação nativa falhou, por isso todos os ícones aparecem. O separador é usado até o Pinscher reabrir."
+        }
+        Text::WarningNativeUnnamedItem => {
+            "Um ícone à direita do separador não pode ficar visível no modo nativo. Mova-o para a esquerda do separador ou desligue a ocultação nativa nos Ajustes."
+        }
+        Text::WarningNativeSplitApps => {
+            "Alguns apps têm ícones dos dois lados. O macOS oculta os ícones de um app juntos, por isso eles continuam visíveis."
+        }
+        Text::WarningNativeAccessibilityRevoked => {
+            "A Acessibilidade foi desligada, por isso todos os ícones aparecem."
+        }
+        Text::WarningNativeNeedsAccessibility => {
+            "Para ocultar ícones em todas as telas, permita a Acessibilidade nos Ajustes."
+        }
+        Text::WarningSystemOverflow => {
+            "O menu de ícones ocultos do macOS (») está aberto e os mostrava ao lado dos menus dos apps, por isso todos os ícones aparecem. Feche-o para ocultar de novo."
+        }
+        Text::WarningNativeReleaseFailed => {
+            "O macOS não confirmou que os ícones ocultos voltaram. O Pinscher continua tentando; encerre o Pinscher para mostrá-los com certeza."
+        }
+        Text::WarningNativeUnreadableApp => {
+            "Um app não respondeu e não pode ser identificado, por isso nada foi ocultado no modo nativo. Tente de novo em instantes ou desligue a ocultação nativa nos Ajustes."
+        }
+        Text::WarningNativeAppOutsideApplications => {
+            "Um app que deveria ficar visível roda fora da pasta Aplicativos, onde o macOS o ocultaria mesmo assim, por isso nada foi ocultado no modo nativo. Mova-o para Aplicativos ou para a esquerda do separador."
+        }
+        Text::WarningNativeAmbiguousAppCopy => {
+            "Um app que deveria ficar visível tem mais de uma cópia, ou roda de uma cópia diferente da que o macOS conhece, por isso nada foi ocultado no modo nativo. Deixe uma única cópia em Aplicativos."
+        }
     }
 }
 

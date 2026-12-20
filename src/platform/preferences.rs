@@ -31,6 +31,9 @@ pub struct SettingsState {
     pub launch_at_login_note: Option<Text>,
     pub always_hidden: bool,
     pub secondary_bar: bool,
+    pub native_hiding: bool,
+    /// How native hiding stands right now, or `None` when the option is off.
+    pub native_status: Option<Text>,
     pub accessibility_missing: bool,
     pub screen_capture_missing: bool,
 }
@@ -46,6 +49,7 @@ pub struct SettingsActions {
     pub launch_at_login: Sel,
     pub always_hidden: Sel,
     pub secondary_bar: Sel,
+    pub native_hiding: Sel,
     pub open_accessibility: Sel,
     pub open_screen_capture: Sel,
     pub refresh_layout: Sel,
@@ -68,6 +72,8 @@ pub struct SettingsWindow {
     launch_at_login_note: Retained<NSTextField>,
     always_hidden: Retained<NSButton>,
     secondary_bar: Retained<NSButton>,
+    native_hiding: Retained<NSButton>,
+    native_status: Retained<NSTextField>,
     accessibility_note: Retained<NSTextField>,
     open_accessibility: Retained<NSButton>,
     screen_capture_note: Retained<NSTextField>,
@@ -164,6 +170,15 @@ impl SettingsWindow {
             target,
             actions.secondary_bar,
         );
+        let native_hiding = checkbox(
+            mtm,
+            t(Text::SettingsNativeHiding),
+            target,
+            actions.native_hiding,
+        );
+        let native_explanation = note(mtm, t(Text::SettingsNativeExplanation));
+        native_explanation.setHidden(false);
+        let native_status = note(mtm, "");
         let accessibility_note = note(mtm, t(Text::SettingsAccessibilityMissing));
         let open_accessibility = button(
             mtm,
@@ -192,6 +207,9 @@ impl SettingsWindow {
                 &heading(mtm, t(Text::SettingsAdvanced)),
                 &always_hidden,
                 &secondary_bar,
+                &native_hiding,
+                &native_explanation,
+                &native_status,
                 &accessibility_note,
                 &open_accessibility,
                 &screen_capture_note,
@@ -202,7 +220,7 @@ impl SettingsWindow {
         let window = window(mtm, t(Text::SettingsTitle));
         let tabs = NSTabView::initWithFrame(
             NSTabView::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(680.0, 500.0)),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(680.0, 640.0)),
         );
         let layout = super::layout_view::LayoutView::new(
             mtm,
@@ -238,6 +256,8 @@ impl SettingsWindow {
             launch_at_login_note,
             always_hidden,
             secondary_bar,
+            native_hiding,
+            native_status,
             accessibility_note,
             open_accessibility,
             screen_capture_note,
@@ -304,6 +324,15 @@ impl SettingsWindow {
 
         set_on(&self.always_hidden, state.always_hidden);
         set_on(&self.secondary_bar, state.secondary_bar);
+        set_on(&self.native_hiding, state.native_hiding);
+        match state.native_status {
+            Some(key) => {
+                self.native_status
+                    .setStringValue(&NSString::from_str(t(key)));
+                self.native_status.setHidden(false);
+            }
+            None => self.native_status.setHidden(true),
+        }
         self.accessibility_note
             .setHidden(!state.accessibility_missing);
         self.open_accessibility
@@ -322,7 +351,7 @@ pub fn is_on(sender: &NSButton) -> bool {
 }
 
 fn window(mtm: MainThreadMarker, title: &str) -> Retained<NSWindow> {
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(680.0, 500.0));
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(680.0, 640.0));
     // SAFETY: standard designated initializer with a valid frame and style; the window is kept
     // alive by `SettingsWindow` and is not released on close (set right below).
     let window = unsafe {
