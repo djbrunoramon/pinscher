@@ -129,6 +129,8 @@ pub struct AppRead {
 pub struct Geometry {
     /// The menu bar strip of every display.
     pub bars: Vec<Rect>,
+    /// The whole frame of every display.
+    pub screens: Vec<Rect>,
     /// Pinscher's separator.
     pub separator: Rect,
 }
@@ -217,7 +219,20 @@ fn side(frame: &Rect, geometry: &Geometry, separator_bar: usize) -> Result<Optio
     if frame.width <= 0.0 || frame.height <= 0.0 {
         return Ok(None);
     }
-    let bar = bar_of(&geometry.bars, frame).ok_or(Refusal::ItemOffBar)?;
+    let Some(bar) = bar_of(&geometry.bars, frame) else {
+        // macOS parks a status item it does not show (hidden by its app, or turned off in System
+        // Settings) in the body of a screen, below the menu bar. It is in no menu bar, so it has
+        // no side. Off every known screen, the side is unknown.
+        let parked = geometry
+            .screens
+            .iter()
+            .any(|screen| screen.contains(frame.x, frame.y));
+        return if parked {
+            Ok(None)
+        } else {
+            Err(Refusal::ItemOffBar)
+        };
+    };
     Ok(Some(
         if bar == separator_bar && frame.x <= geometry.separator.x {
             Side::Hidden
@@ -772,6 +787,7 @@ mod tests {
     fn geo(separator_x: f64) -> Geometry {
         Geometry {
             bars: vec![bar(0.0, 0.0, 3000.0)],
+            screens: Vec::new(),
             separator: Rect {
                 x: separator_x,
                 y: 0.0,
@@ -1336,10 +1352,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_item_parked_in_the_body_of_a_screen_has_no_side() {
+        // Measured on macOS 27: a status item that macOS does not show (its app hides it, or it is
+        // turned off in System Settings) is parked at the bottom-left corner of the screen, at
+        // (7, 1317) on a 2056x1329 pt display. It is in no menu bar, and refusing because of it
+        // stopped native hiding on every collapse.
+        let mut geometry = geo(500.0);
+        geometry.screens = vec![Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 2056.0,
+            height: 1329.0,
+        }];
+        let items = [
+            item("com.example.shown", 900.0),
+            item("com.example.hidden", 100.0),
+            AppRead {
+                frames: vec![Rect {
+                    x: 7.0,
+                    y: 1317.0,
+                    width: 24.0,
+                    height: 24.0,
+                }],
+                ..item("com.example.parked", 0.0)
+            },
+        ];
+        let hold = allow_list(&items, Some(&geometry), OWN).unwrap();
+        assert_eq!(hold.bundles, ["com.example.shown", OWN]);
+        // Outside every known screen, the side stays unknown.
+        let lost = [
+            item("com.example.shown", 900.0),
+            item_at("com.example.lost", 100.0, 2000.0),
+        ];
+        assert_eq!(
+            allow_list(&lost, Some(&geometry), OWN),
+            Err(Refusal::ItemOffBar)
+        );
+    }
+
     /// Built-in display at the origin, 1512 points wide, with the separator at 800.
     fn with_external(external: Rect) -> Geometry {
         Geometry {
             bars: vec![bar(0.0, 0.0, 1512.0), external],
+            screens: Vec::new(),
             separator: Rect {
                 x: 800.0,
                 y: 0.0,
@@ -1420,6 +1476,7 @@ mod tests {
     fn negative_coordinates_with_the_separator_on_the_left_display_work() {
         let geometry = Geometry {
             bars: vec![bar(-2560.0, 0.0, 2560.0), bar(0.0, 0.0, 1512.0)],
+            screens: Vec::new(),
             separator: Rect {
                 x: -1000.0,
                 y: 0.0,

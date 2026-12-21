@@ -257,8 +257,21 @@ impl StatusBar {
                 }
             })
             .collect();
+        let screens = screens
+            .iter()
+            .map(|screen| {
+                let frame = screen.frame();
+                crate::core::layout::Rect {
+                    x: frame.origin.x,
+                    y: primary_top - frame.max().y,
+                    width: frame.size.width,
+                    height: frame.size.height,
+                }
+            })
+            .collect();
         Some(crate::core::native_visibility::Geometry {
             bars,
+            screens,
             separator: crate::core::layout::Rect {
                 x: separator.origin.x,
                 y: primary_top - separator.max().y,

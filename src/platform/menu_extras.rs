@@ -557,6 +557,7 @@ mod tests {
         };
         let geometry = Geometry {
             bars: vec![bar],
+            screens: Vec::new(),
             separator: Rect {
                 x: 500.0,
                 y: 0.0,
