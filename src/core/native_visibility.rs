@@ -121,6 +121,9 @@ pub struct AppRead {
     /// True for a background-only process (no Dock icon, no windows), which macOS does not let
     /// own status items.
     pub background_only: bool,
+    /// True when the first read failed with `CannotComplete` before the messaging timeout could
+    /// run out: the process has no Accessibility server at all, as opposed to a hung app.
+    pub refused: bool,
 }
 
 /// Where each display's menu bar and Pinscher's separator are, in Accessibility's global
@@ -194,6 +197,28 @@ fn bar_of(bars: &[Rect], rect: &Rect) -> Option<usize> {
     bars.iter().position(|bar| bar.contains(x, y))
 }
 
+/// Whether `frame` is where macOS parks a status item it does not show: clear of every menu bar
+/// and reaching the bottom edge of a known screen. Measured on macOS 27: (7, 1317) with 24x24 pt
+/// on a 2056x1329 pt display.
+fn is_parked(frame: &Rect, geometry: &Geometry) -> bool {
+    let overlaps = |bar: &Rect| {
+        frame.x < bar.x + bar.width
+            && bar.x < frame.x + frame.width
+            && frame.y < bar.y + bar.height
+            && bar.y < frame.y + frame.height
+    };
+    !geometry.bars.iter().any(overlaps)
+        && geometry.screens.iter().any(|screen| {
+            let bottom = screen.y + screen.height;
+            (screen.x..screen.x + screen.width).contains(&frame.x)
+                && (screen.y..bottom).contains(&frame.y)
+                && frame.y + frame.height >= bottom - PARKED_EDGE
+        })
+}
+
+/// How close to the bottom edge of the screen, in points, a parked item reaches.
+const PARKED_EDGE: f64 = 1.0;
+
 /// The index of the bar that shows the separator, once every bar and the separator are valid.
 fn separator_bar(geometry: Option<&Geometry>) -> Result<usize, Refusal> {
     let geometry = geometry.ok_or(Refusal::InvalidBoundary)?;
@@ -221,12 +246,9 @@ fn side(frame: &Rect, geometry: &Geometry, separator_bar: usize) -> Result<Optio
     }
     let Some(bar) = bar_of(&geometry.bars, frame) else {
         // macOS parks a status item it does not show (hidden by its app, or turned off in System
-        // Settings) in the body of a screen, below the menu bar. It is in no menu bar, so it has
-        // no side. Off every known screen, the side is unknown.
-        let parked = geometry
-            .screens
-            .iter()
-            .any(|screen| screen.contains(frame.x, frame.y));
+        // Settings) at the bottom edge of a screen. It is in no menu bar, so it has no side.
+        // Anywhere else off the bars, the side is unknown.
+        let parked = is_parked(frame, geometry);
         return if parked {
             Ok(None)
         } else {
@@ -268,9 +290,10 @@ pub fn allow_list(
             visible |= side(frame, geometry, separator)? == Some(Side::Visible);
         }
         let bundle = usable(app.bundle.as_deref());
-        // A background-only process cannot own status items, so an unanswered read from one
-        // (macOS answers `CannotComplete` at once) leaves no side unknown.
-        let answered = app.complete || (app.background_only && app.frames.is_empty());
+        // A background-only process cannot own status items. One with no Accessibility server
+        // (macOS answers `CannotComplete` at once) leaves no side unknown; a hung one still does.
+        let answered =
+            app.complete || (app.background_only && app.refused && app.frames.is_empty());
         let keep = if !answered {
             bundle.ok_or(Refusal::UnnamedPartialRead)?
         } else if visible {
@@ -809,6 +832,7 @@ mod tests {
             frames: vec![frame(x, y)],
             complete: true,
             background_only: false,
+            refused: false,
         }
     }
 
@@ -820,6 +844,7 @@ mod tests {
             frames,
             complete: false,
             background_only: false,
+            refused: false,
         }
     }
 
@@ -1000,12 +1025,14 @@ mod tests {
         let healthy = item("com.example.healthy", 900.0);
         let daemon = AppRead {
             background_only: true,
+            refused: true,
             ..partial(None, vec![])
         };
         // A named helper that macOS does not resolve (a browser's plugin process) is not kept
         // either, so it cannot fail the copy check.
         let helper = AppRead {
             background_only: true,
+            refused: true,
             resolved: None,
             ..partial(Some("com.example.helper"), vec![])
         };
@@ -1023,6 +1050,25 @@ mod tests {
                 Some(&geo(500.0)),
                 OWN
             ),
+            Err(Refusal::UnnamedPartialRead)
+        );
+        // Review A-3: a background-only process that timed out (hung) or failed in another way
+        // may still own an item, so it refuses like any other unread app.
+        let hung = AppRead {
+            background_only: true,
+            ..partial(None, vec![])
+        };
+        assert_eq!(
+            allow_list(&[healthy.clone(), hung], Some(&geo(500.0)), OWN),
+            Err(Refusal::UnnamedPartialRead)
+        );
+        // Refusing at once only counts for a background-only process.
+        let regular = AppRead {
+            refused: true,
+            ..partial(None, vec![])
+        };
+        assert_eq!(
+            allow_list(&[healthy.clone(), regular], Some(&geo(500.0)), OWN),
             Err(Refusal::UnnamedPartialRead)
         );
         // A background-only process with an item it could read is judged by that item.
@@ -1045,6 +1091,7 @@ mod tests {
             frames: vec![],
             complete: true,
             background_only: false,
+            refused: false,
         };
         let hold = allow_list(
             &[item("com.example.left", 1.0), none],
@@ -1096,6 +1143,7 @@ mod tests {
             frames: Vec::new(),
             complete: true,
             background_only: false,
+            refused: false,
         };
         let tool = item("com.example.tool", 900.0);
         let copy = empty("com.example.tool", "/Users/someone/Tools/Tool.app");
@@ -1260,6 +1308,7 @@ mod tests {
             frames: vec![frame(900.0, 2.0)],
             complete: true,
             background_only: false,
+            refused: false,
         }];
         assert_eq!(
             allow_list(&items, Some(&geo(500.0)), OWN),
@@ -1291,6 +1340,7 @@ mod tests {
             frames: vec![frame(100.0, 2.0)],
             complete: true,
             background_only: false,
+            refused: false,
         }];
         assert_eq!(
             allow_list(&items, Some(&geo(500.0)), OWN).unwrap().bundles,
@@ -1384,6 +1434,94 @@ mod tests {
         let lost = [
             item("com.example.shown", 900.0),
             item_at("com.example.lost", 100.0, 2000.0),
+        ];
+        assert_eq!(
+            allow_list(&lost, Some(&geometry), OWN),
+            Err(Refusal::ItemOffBar)
+        );
+    }
+
+    fn parked_at(bundle: &str, x: f64, y: f64) -> AppRead {
+        AppRead {
+            frames: vec![Rect {
+                x,
+                y,
+                width: 24.0,
+                height: 24.0,
+            }],
+            ..item(bundle, 0.0)
+        }
+    }
+
+    #[test]
+    fn only_an_item_at_the_bottom_edge_of_a_screen_counts_as_parked() {
+        // Review A-1: anything else off the bars (an item being dragged or animated, a bar taller
+        // than measured, another manager drawing items below the bar) keeps its side unknown.
+        let mut geometry = geo(500.0);
+        geometry.screens = vec![Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 2056.0,
+            height: 1329.0,
+        }];
+        let shown = item("com.example.shown", 900.0);
+        for y in [30.0, 600.0, 1290.0] {
+            assert_eq!(
+                allow_list(
+                    &[shown.clone(), parked_at("com.example.odd", 7.0, y)],
+                    Some(&geometry),
+                    OWN
+                ),
+                Err(Refusal::ItemOffBar),
+                "{y}"
+            );
+        }
+        // Overlapping the bar, with the center below it, is not parked either.
+        assert_eq!(
+            allow_list(
+                &[shown.clone(), parked_at("com.example.odd", 7.0, 20.0)],
+                Some(&geometry),
+                OWN
+            ),
+            Err(Refusal::ItemOffBar)
+        );
+        assert!(
+            allow_list(
+                &[shown, parked_at("com.example.parked", 7.0, 1317.0)],
+                Some(&geometry),
+                OWN
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_item_parked_on_an_external_display_is_ignored_and_its_bar_still_counts() {
+        let mut geometry = with_external(bar(1512.0, 0.0, 2560.0));
+        geometry.screens = vec![
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1512.0,
+                height: 982.0,
+            },
+            Rect {
+                x: 1512.0,
+                y: 0.0,
+                width: 2560.0,
+                height: 1440.0,
+            },
+        ];
+        let items = [
+            item_at("com.example.external", 2000.0, 2.0),
+            item("com.example.hidden", 100.0),
+            parked_at("com.example.parked", 1519.0, 1428.0),
+        ];
+        let hold = allow_list(&items, Some(&geometry), OWN).unwrap();
+        assert_eq!(hold.bundles, ["com.example.external", OWN]);
+        let lost = [
+            item_at("com.example.external", 2000.0, 2.0),
+            parked_at("com.example.odd", 1519.0, 700.0),
         ];
         assert_eq!(
             allow_list(&lost, Some(&geometry), OWN),
