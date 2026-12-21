@@ -20,6 +20,7 @@ Com uma única barra mensurável, o app continua tentando recolher pelo limite d
 | Spaces separados desativados | Aplique a preferência conforme indicado pelos Ajustes e repita com cada tela como principal. Registre onde a barra aparece. Com Spaces separados ativados, troque o Space de uma tela com a barra recolhida e confira o resultado nas duas. |
 | Conectar, desconectar, reconectar ou mudar a principal | Repita com a barra expandida e recolhida. Observe após a alteração e antes do próximo clique. Se o app mantiver o colapso, confira novamente os itens fixos. Se recuperar o estado expandido, tente recolher depois que a topologia se estabilizar. |
 | Overflow do macOS (») aberto, no MacBook com notch | Com a barra recolhida, clique no chevron do sistema. Esperado: em até 0,5 s o Pinscher expande (`recovering expanded menu bar reason=SystemOverflow`), os ícones voltam para a direita e só os que não cabem ficam à esquerda do notch. Com o overflow aberto, recolher é recusado com o mesmo motivo. Feche o overflow e recolha de novo: deve funcionar. Verificado na tela interna em 20/12/2026; numa tela externa sem notch, anote onde o overflow aparece. |
+| Overflow do macOS (») aberto, com o divisor sempre oculto ativo | Com a barra recolhida e depois com ela expandida, abra o overflow. Esperado: nenhum item do Pinscher visível à esquerda do notch; o divisor sempre oculto vira uma fatia de 1 pt sem imagem (na Acessibilidade, um item do Pinscher com uns 3 pt de largura e sem descrição). Ícones de outros apps que não cabem à direita podem continuar ali: é o overflow do macOS. Feche o overflow e recolha: o divisor volta ao normal. Verificado na tela interna em 20/12/2026 (build 71); sem teste em monitor externo nem em tela sem notch. |
 | Divisor sempre oculto, auto-ocultação e ocultação ao iniciar | Reative um recurso por vez. Com os dois divisores ordenados, confirme as seções ao expandir e recolher. Em um cenário de recuperação, confirme que ambos voltam a fino e que um timer já disparado não volta a alargar o separador. Teste também fechar o arranjo e voltar de uma revelação temporária da barra secundária se os recursos estiverem habilitados. |
 
 Um resultado seguro quando o layout deixa de ser verificável é o retorno dos separadores a fino, com os itens renderizados conforme o espaço normalmente disponível na barra. Quando houver espaço seguro, o app ainda depende de o macOS redistribuir os itens à esquerda. Compare qualquer item que desapareça com o controle expandido usando o mesmo app ativo.
@@ -28,7 +29,7 @@ Um resultado seguro quando o layout deixa de ser verificável é o retorno dos s
 
 - Em `separator geometry`, anote `icon_screen`, `separator_screen`, `screen_width` em pontos, `requested_length` e `reason`. Os números de tela são identificadores locais, úteis para comparar linhas da mesma execução.
 - Em `recovering expanded menu bar`, anote o motivo. `LayoutUnknown` indica que faltou uma posição confiável ou as telas divergem. `SeparatorRightOfIcon` indica ordem inválida. `NoSafeLength` indica reserva desconhecida em alguma barra, medida inválida ou espaço insuficiente para alargar com segurança. Na recuperação, a largura pedida ao AppKit volta a comprimento variável (`-1`).
-- `SystemOverflow` indica que o overflow do macOS 27 (chevron » "Mostrar Itens Ocultos da Barra de Menus") estava aberto e mostrava um item do Pinscher à esquerda do notch. O Pinscher expande e o menu pede para fechar o overflow; recolher volta a funcionar depois de fechá-lo.
+- `SystemOverflow` indica que o overflow do macOS 27 (chevron » "Mostrar Itens Ocultos da Barra de Menus") estava aberto e mostrava um item do Pinscher à esquerda do notch. O Pinscher expande e o menu pede para fechar o overflow; recolher volta a funcionar depois de fechá-lo. Enquanto o overflow está aberto, o divisor sempre oculto fica encolhido e sem imagem; ele não gera linhas `separator geometry` próprias.
 - Correlacione com `toggle` ou `auto-hide timer fired`, quando houver. Anote o passo da matriz e o que cada barra mostrou. O log informa o comprimento pedido, enquanto a largura efetivamente aplicada e o deslocamento são observações da interface. Se precisar do log unificado, use `/usr/bin/log stream --level debug --predicate 'subsystem == "io.github.djbrunoramon.pinscher"'`.
 - Compartilhe apenas as linhas e observações necessárias, sem nomes de apps, caminhos pessoais ou capturas com conteúdo da interface.
 
@@ -77,5 +78,22 @@ O código decide o lado só na barra que mostra o separador. Um app cujo item o 
 | "Revelar todos os ícones para organizar…" e ⌥⌘P | Todos voltam. |
 | Ativação sem resposta do macOS | Não reproduzível à mão; coberto por teste com fake (`a_missing_callback_fails_open_after_the_deadline`). Se ocorrer, em até 5 s todos voltam e o separador é usado. |
 | Falha ao liberar | Não reproduzível à mão; coberto por teste com fake. Se o menu avisar que o macOS não confirmou, encerre o Pinscher e confira que todos voltam. |
+
+### Resultado na tela interna (21/12/2026, build 75, macOS 27)
+
+Só a tela interna com notch; sem monitor externo. `native hold allowed=8 apps=122 incomplete=29`.
+
+| Cenário | Resultado |
+|---|---|
+| Recolhido, overflow fechado | Os apps à esquerda do separador somem; nenhum ícone à esquerda do notch; sem chevron (nada sobra). |
+| Recolhido, overflow aberto | Nenhum ícone à esquerda do notch. |
+| Expandido, overflow fechado | Todos à direita; o que não cabe fica no overflow fechado. |
+| Expandido, overflow aberto | Só o que não cabe à direita aparece à esquerda do notch (expandir mostra tudo); o divisor sempre oculto fica escondido. |
+| Relógio, recolhido | Não abre a Central de Notificações (abre com a barra expandida). Limitação conhecida. |
+| Central de Controle, recolhido | Abre normalmente. |
+| Câmera ou microfone | Não testado (nenhum em uso). |
+| ⌥⌘P, "Revelar todos…", desmarcar a opção, encerrar pelo menu, `SIGTERM` | Todos voltam. |
+| `SIGKILL`, revogar a Acessibilidade | Não testados nesta rodada (sem permissão para mexer na Acessibilidade; `SIGKILL` foi medido antes com o app de teste). |
+| Itens na seção sempre oculta com o overflow aberto (separador) | Não testado: esta config não tinha itens nessa seção. Com o separador, o divisor escondido deixa de empurrá-los, e o macOS pode desenhá-los à esquerda do notch enquanto o overflow está aberto; a ocultação nativa os retira da barra. |
 
 Se algum ícone não voltar: encerre o Pinscher; se ainda faltar, `killall MenuBarAgent`. Anote o passo e os logs e compartilhe sem nomes de apps nem capturas.

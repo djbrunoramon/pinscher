@@ -203,7 +203,7 @@ define_class!(
                     if self.retry_startup_collapse() {
                         // Keep both sections expanded while the status items are settling.
                         status_bar.apply(mtm, None);
-                        let _ = status_bar.apply_always_hidden(mtm, false);
+                        let _ = status_bar.apply_always_hidden(mtm, self.resting_divider(status_bar));
                     } else {
                         self.recover_geometry(status_bar, blocked);
                     }
@@ -550,6 +550,8 @@ impl AppDelegate {
 
     fn configure_always_hidden(&self) {
         let enabled = self.ivars().config.borrow().advanced.always_hidden;
+        // A divider created now starts thin, whatever the previous one went through.
+        self.ivars().bar.borrow_mut().reset_overflow_divider();
         if let Some(status_bar) = self.ivars().status_bar.get() {
             status_bar.set_always_hidden(self.mtm(), self.lang(), enabled);
         }
@@ -572,7 +574,7 @@ impl AppDelegate {
                 Ok(length) => {
                     // Items left of the optional divider are also left of the normal one.
                     // Reserve room for one spacer at a time.
-                    let _ = status.apply_always_hidden(mtm, false);
+                    let _ = status.apply_always_hidden(mtm, self.resting_divider(status));
                     status.apply(mtm, Some(length));
                 }
                 Err(reason) => {
@@ -601,7 +603,14 @@ impl AppDelegate {
         self.ivars().timer.borrow_mut().cancel();
         self.ivars().startup_collapse.set(false);
         status.apply(self.mtm(), None);
-        let _ = status.apply_always_hidden(self.mtm(), false);
+        let _ = status.apply_always_hidden(self.mtm(), self.resting_divider(status));
+    }
+
+    /// The always-hidden divider when it is not grown: thin, or hidden while the open macOS
+    /// overflow shows it next to the app menus.
+    fn resting_divider(&self, status: &StatusBar) -> Divider {
+        let in_overflow = status.always_hidden_in_system_overflow(self.mtm());
+        self.ivars().bar.borrow().resting_divider(in_overflow)
     }
 
     fn revalidate_geometry(&self, change: Change) {
@@ -636,7 +645,18 @@ impl AppDelegate {
                 && bar.visibility() == Visibility::Expanded
                 && bar.always_hidden_divider(status.layout(mtm), x) == Divider::Collapsed
         });
-        if let Err(reason) = status.apply_always_hidden(mtm, collapsed) {
+        let wanted = if collapsed {
+            Divider::Collapsed
+        } else {
+            Divider::Thin
+        };
+        let in_overflow = status.always_hidden_in_system_overflow(mtm);
+        let divider = self
+            .ivars()
+            .bar
+            .borrow_mut()
+            .overflow_divider(wanted, in_overflow);
+        if let Err(reason) = status.apply_always_hidden(mtm, divider) {
             self.recover_geometry(status, reason);
         }
     }

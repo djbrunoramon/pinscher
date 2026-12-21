@@ -3,8 +3,8 @@
 //! Holds no decisions: `core::bar` decides, this module only reads positions and applies state.
 
 use crate::core::bar::{
-    BarSpace, Blocked, ItemPosition, Layout, Screen, in_system_overflow, safe_collapsed_length,
-    same_screen_layout,
+    BarSpace, Blocked, Divider, ItemPosition, Layout, OVERFLOW_DIVIDER_LENGTH, Screen,
+    in_system_overflow, safe_collapsed_length, same_screen_layout,
 };
 use crate::core::l10n::{Lang, Text, text};
 use objc2::MainThreadMarker;
@@ -173,6 +173,18 @@ impl StatusBar {
         })
     }
 
+    /// Whether the open macOS overflow is showing the always-hidden divider next to the app menus.
+    #[must_use]
+    pub fn always_hidden_in_system_overflow(&self, mtm: MainThreadMarker) -> bool {
+        self.always_hidden.borrow().as_ref().is_some_and(|item| {
+            item_position(item, mtm)
+                .zip(item_window(item, mtm))
+                .is_some_and(|(position, window)| {
+                    in_system_overflow(position, window.frame().size.width)
+                })
+        })
+    }
+
     pub fn log_recovery(&self, mtm: MainThreadMarker, reason: Blocked) {
         let icon = item_position(&self.icon, mtm);
         let separator = item_position(&self.separator, mtm);
@@ -245,8 +257,21 @@ impl StatusBar {
                 }
             })
             .collect();
+        let screens = screens
+            .iter()
+            .map(|screen| {
+                let frame = screen.frame();
+                crate::core::layout::Rect {
+                    x: frame.origin.x,
+                    y: primary_top - frame.max().y,
+                    width: frame.size.width,
+                    height: frame.size.height,
+                }
+            })
+            .collect();
         Some(crate::core::native_visibility::Geometry {
             bars,
+            screens,
             separator: crate::core::layout::Rect {
                 x: separator.origin.x,
                 y: primary_top - separator.max().y,
@@ -278,15 +303,16 @@ impl StatusBar {
     pub fn apply_always_hidden(
         &self,
         mtm: MainThreadMarker,
-        collapsed: bool,
+        divider: Divider,
     ) -> Result<(), Blocked> {
         let slot = self.always_hidden.borrow();
         if let Some(item) = slot.as_ref() {
-            let result = if collapsed {
-                self.length_for(mtm, item, &self.always_hidden_thin_width)
-                    .map(Some)
-            } else {
-                Ok(None)
+            let result = match divider {
+                Divider::Collapsed => self
+                    .length_for(mtm, item, &self.always_hidden_thin_width)
+                    .map(Some),
+                Divider::Thin => Ok(None),
+                Divider::Hidden => Ok(Some(OVERFLOW_DIVIDER_LENGTH)),
             };
             apply_length(item, mtm, result.ok().flatten());
             result?;

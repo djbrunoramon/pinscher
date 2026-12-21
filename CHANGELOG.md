@@ -13,6 +13,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - On macOS 27, opening the system overflow menu (») no longer shows the hidden icons next to the Apple menu: Pinscher expands and asks to close it before collapsing again.
+- With the macOS 27 overflow menu open, the always-hidden divider no longer shows next to the app menus, left of the notch: Pinscher shrinks it to an invisible 1 pt sliver until the bar is next collapsed or expanded. With the separator, other apps' icons that do not fit right of the notch are still placed there by macOS; native hiding removes them.
+- Native hiding no longer refuses every collapse because of background-only processes that never answer Accessibility, or because of a status item that macOS parks in the body of the screen instead of showing it.
 
 ## [0.1.0] - 2026-11-06
 

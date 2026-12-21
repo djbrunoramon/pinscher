@@ -195,7 +195,19 @@ pub enum Divider {
     Thin,
     /// Grown so items left of it stay off screen even when the bar is expanded.
     Collapsed,
+    /// Shrunk to a sliver that draws nothing, while the open macOS overflow lays it out left of
+    /// the notch. The sliver stays there so Pinscher still sees that the overflow is open.
+    Hidden,
 }
+
+/// Length of the hidden always-hidden divider: wide enough for macOS to keep its window on
+/// screen, too narrow to show anything.
+pub const OVERFLOW_DIVIDER_LENGTH: f64 = 1.0;
+/// Refresh ticks (0.5 s each) the hidden divider must stay out of the overflow before it is
+/// shown again.
+pub const OVERFLOW_QUIET_TICKS: u32 = 4;
+/// Longest wait, in ticks, after the divider kept going back into the overflow (about 64 s).
+pub const OVERFLOW_QUIET_MAX_TICKS: u32 = 128;
 
 /// A one-shot collapse request for the platform timer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +224,62 @@ pub struct Bar {
     generation: u64,
     user_expanded: bool,
     revealing_all: bool,
+    divider: OverflowLatch,
+}
+
+/// Keeps the always-hidden divider hidden while the macOS overflow may still be open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverflowLatch {
+    hidden: bool,
+    /// Ticks in a row the hidden divider stayed out of the overflow.
+    quiet: u32,
+    /// Quiet ticks needed before showing it again.
+    release_after: u32,
+    /// Ticks since the last automatic release, while a return to the overflow still counts as
+    /// "it was open after all".
+    since_release: Option<u32>,
+}
+
+impl Default for OverflowLatch {
+    fn default() -> Self {
+        Self {
+            hidden: false,
+            quiet: 0,
+            release_after: OVERFLOW_QUIET_TICKS,
+            since_release: None,
+        }
+    }
+}
+
+impl OverflowLatch {
+    fn update(&mut self, wanted: Divider, in_system_overflow: bool) -> Divider {
+        if in_system_overflow {
+            if !self.hidden && self.since_release.is_some() {
+                self.release_after = (self.release_after * 2).min(OVERFLOW_QUIET_MAX_TICKS);
+            }
+            self.hidden = true;
+            self.quiet = 0;
+            self.since_release = None;
+            return Divider::Hidden;
+        }
+        if self.hidden {
+            self.quiet += 1;
+            if self.quiet < self.release_after {
+                return Divider::Hidden;
+            }
+            self.hidden = false;
+            self.quiet = 0;
+            self.since_release = Some(0);
+        } else if let Some(ticks) = self.since_release {
+            let ticks = ticks + 1;
+            if ticks >= self.release_after {
+                *self = Self::default();
+            } else {
+                self.since_release = Some(ticks);
+            }
+        }
+        wanted
+    }
 }
 
 impl Default for Bar {
@@ -222,6 +290,7 @@ impl Default for Bar {
             generation: 0,
             user_expanded: false,
             revealing_all: false,
+            divider: OverflowLatch::default(),
         }
     }
 }
@@ -328,6 +397,36 @@ impl Bar {
         }
     }
 
+    /// How to draw the always-hidden divider, given whether the open macOS overflow shows it left
+    /// of the notch.
+    ///
+    /// That divider is the leftmost Pinscher item, so it is always the first one macOS moves into
+    /// its overflow; with the overflow open, even the thin divider would show next to the app
+    /// menus. Once hidden it stays hidden until the bar is next collapsed or expanded, or until it
+    /// stays out of the overflow for [`OVERFLOW_QUIET_TICKS`] refreshes. If macOS only fitted the
+    /// sliver right of the notch and the overflow is still open, the divider goes back into it;
+    /// each such return doubles the wait (up to [`OVERFLOW_QUIET_MAX_TICKS`]), so it never blinks
+    /// on every refresh.
+    pub fn overflow_divider(&mut self, wanted: Divider, in_system_overflow: bool) -> Divider {
+        self.divider.update(wanted, in_system_overflow)
+    }
+
+    /// The divider at rest (thin) outside the refresh: hidden while the overflow shows it or the
+    /// latch holds. Only reads the latch.
+    #[must_use]
+    pub fn resting_divider(&self, in_system_overflow: bool) -> Divider {
+        if in_system_overflow || self.divider.hidden {
+            Divider::Hidden
+        } else {
+            Divider::Thin
+        }
+    }
+
+    /// Forgets that the divider was hidden for the macOS overflow, for a newly created divider.
+    pub fn reset_overflow_divider(&mut self) {
+        self.divider = OverflowLatch::default();
+    }
+
     /// Reveals both sections and invalidates outstanding collapse requests.
     pub fn recover_expanded(&mut self) -> Action {
         if self.revealing_all && !self.user_expanded {
@@ -374,6 +473,7 @@ impl Bar {
         }
         self.visibility = visibility;
         self.generation = self.generation.wrapping_add(1);
+        self.divider = OverflowLatch::default();
         self.user_expanded = visibility == Visibility::Expanded;
         if visibility == Visibility::Collapsed {
             self.revealing_all = false;
@@ -811,6 +911,131 @@ mod tests {
             Divider::Thin
         );
         assert_eq!(bar.always_hidden_divider(None, 900.0), Divider::Thin);
+    }
+
+    #[test]
+    fn always_hidden_divider_draws_nothing_while_the_macos_overflow_shows_it() {
+        // Regression: with the macOS 27 overflow open, the thin divider (a "/") was drawn in the
+        // segment left of the notch, next to the app menus.
+        for wanted in [Divider::Thin, Divider::Collapsed] {
+            let mut bar = Bar::new();
+            assert_eq!(bar.overflow_divider(wanted, false), wanted);
+            assert_eq!(bar.overflow_divider(wanted, true), Divider::Hidden);
+        }
+        // The hidden divider keeps a sliver so Pinscher still sees the overflow open. macOS
+        // reports 3 pt for the 1 pt length.
+        for width in [OVERFLOW_DIVIDER_LENGTH, 3.0] {
+            let left_of_notch = ItemPosition {
+                screen: NOTCHED,
+                x: 844.0,
+            };
+            assert!(in_system_overflow(left_of_notch, width));
+            let right_of_notch = ItemPosition {
+                screen: NOTCHED,
+                x: 1172.0,
+            };
+            assert!(!in_system_overflow(right_of_notch, width));
+        }
+    }
+
+    #[test]
+    fn hidden_divider_stays_hidden_until_the_bar_changes() {
+        // If macOS fits the shrunk divider right of the notch while the overflow is still open,
+        // growing it back would send it to the overflow again and make it blink every tick.
+        let mut bar = Bar::new();
+        bar.set_auto_hide(Some(Duration::from_secs(5)));
+        assert_eq!(bar.overflow_divider(Divider::Thin, true), Divider::Hidden);
+        assert_eq!(
+            bar.overflow_divider(Divider::Collapsed, false),
+            Divider::Hidden
+        );
+        // Recovering from the open overflow is not a change by the user.
+        bar.collapse(Some(ORDERED));
+        bar.recover_expanded();
+        assert_eq!(bar.overflow_divider(Divider::Thin, true), Divider::Hidden);
+        assert_eq!(bar.overflow_divider(Divider::Thin, false), Divider::Hidden);
+        // The next collapse or expand, by the user or the auto-hide timer, looks again.
+        bar.expand();
+        bar.collapse(Some(ORDERED));
+        assert_eq!(bar.overflow_divider(Divider::Thin, false), Divider::Thin);
+        assert_eq!(bar.overflow_divider(Divider::Thin, true), Divider::Hidden);
+        bar.expand();
+        assert_eq!(
+            bar.overflow_divider(Divider::Collapsed, false),
+            Divider::Collapsed
+        );
+    }
+
+    #[test]
+    fn hidden_divider_comes_back_once_the_overflow_stays_closed() {
+        // Review A-2: after the overflow closes with the bar expanded, the divider must come back
+        // (and push the always-hidden section again) without waiting for the next toggle.
+        let mut bar = Bar::new();
+        assert_eq!(bar.overflow_divider(Divider::Thin, true), Divider::Hidden);
+        for _ in 1..OVERFLOW_QUIET_TICKS {
+            assert_eq!(
+                bar.overflow_divider(Divider::Collapsed, false),
+                Divider::Hidden
+            );
+        }
+        assert_eq!(
+            bar.overflow_divider(Divider::Collapsed, false),
+            Divider::Collapsed
+        );
+        // Still open after all: it went back into the overflow, so the next try waits twice as
+        // long and the divider never blinks every tick.
+        assert_eq!(
+            bar.overflow_divider(Divider::Collapsed, true),
+            Divider::Hidden
+        );
+        for _ in 1..2 * OVERFLOW_QUIET_TICKS {
+            assert_eq!(bar.overflow_divider(Divider::Thin, false), Divider::Hidden);
+        }
+        assert_eq!(bar.overflow_divider(Divider::Thin, false), Divider::Thin);
+        // The wait is capped.
+        for _ in 0..12 {
+            assert_eq!(bar.overflow_divider(Divider::Thin, true), Divider::Hidden);
+            let mut ticks = 1;
+            while bar.overflow_divider(Divider::Thin, false) == Divider::Hidden {
+                ticks += 1;
+            }
+            assert!(ticks <= OVERFLOW_QUIET_MAX_TICKS);
+        }
+        // Once it stays out long enough, the wait goes back to the short one.
+        for _ in 0..OVERFLOW_QUIET_MAX_TICKS {
+            bar.overflow_divider(Divider::Thin, false);
+        }
+        assert_eq!(bar.overflow_divider(Divider::Thin, true), Divider::Hidden);
+        for _ in 1..OVERFLOW_QUIET_TICKS {
+            bar.overflow_divider(Divider::Thin, false);
+        }
+        assert_eq!(bar.overflow_divider(Divider::Thin, false), Divider::Thin);
+    }
+
+    #[test]
+    fn reading_the_divider_outside_the_refresh_does_not_count_as_a_tick() {
+        // Review N-2: only the 0.5 s refresh advances the latch; recovery, collapse and native
+        // paths only read it.
+        let mut bar = Bar::new();
+        assert_eq!(bar.overflow_divider(Divider::Thin, true), Divider::Hidden);
+        for _ in 0..10 * OVERFLOW_QUIET_TICKS {
+            assert_eq!(bar.resting_divider(false), Divider::Hidden);
+        }
+        for _ in 1..OVERFLOW_QUIET_TICKS {
+            assert_eq!(bar.overflow_divider(Divider::Thin, false), Divider::Hidden);
+        }
+        assert_eq!(bar.overflow_divider(Divider::Thin, false), Divider::Thin);
+        assert_eq!(bar.resting_divider(false), Divider::Thin);
+        // Seen in the overflow, it is hidden at once even before the next refresh.
+        assert_eq!(bar.resting_divider(true), Divider::Hidden);
+    }
+
+    #[test]
+    fn re_enabling_the_divider_starts_it_visible() {
+        let mut bar = Bar::new();
+        assert_eq!(bar.overflow_divider(Divider::Thin, true), Divider::Hidden);
+        bar.reset_overflow_divider();
+        assert_eq!(bar.overflow_divider(Divider::Thin, false), Divider::Thin);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use crate::core::layout::{RawItem, Rect};
 use crate::core::native_visibility::AppRead;
 use crate::platform::permissions;
-use objc2_app_kit::NSWorkspace;
+use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType, CGPoint, CGSize};
 use objc2_foundation::NSString;
@@ -77,13 +77,10 @@ pub fn app_items() -> Vec<AppRead> {
                 .and_then(|url| url.path())
                 .map(|p| p.to_string()),
         );
-        apps.push(app_read(
-            &Ax,
-            &ax_app(owner_pid),
-            bundle,
-            path,
-            resolved_path,
-        ));
+        apps.push(AppRead {
+            background_only: background_only(app.activationPolicy()),
+            ..app_read(&Ax, &ax_app(owner_pid), bundle, path, resolved_path)
+        });
     }
     apps
 }
@@ -158,12 +155,16 @@ enum ExtrasError {
     Absent(AXError),
     /// A read failed, so the app may have items whose side is unknown.
     Failed(AXError),
+    /// The first read failed with `CannotComplete` at once: the process has no Accessibility
+    /// server. Still unread, so its side stays unknown unless it is background-only.
+    Refused,
 }
 
 impl ExtrasError {
     fn code(self) -> AXError {
         match self {
             Self::Absent(code) | Self::Failed(code) => code,
+            Self::Refused => AXError::CannotComplete,
         }
     }
 }
@@ -176,6 +177,10 @@ trait ExtrasSource {
     /// Every child of the bar; `None` for one that is not an AX element.
     fn children(&self, bar: &Self::Element) -> Result<Vec<Option<Self::Element>>, AXError>;
     fn frame(&self, element: &Self::Element) -> Option<Rect>;
+    /// The clock used to tell an immediate refusal from a timeout.
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
 }
 
 /// The real Accessibility reads.
@@ -219,9 +224,13 @@ fn extras_children<S: ExtrasSource>(
     app: &S::Element,
 ) -> Result<Vec<Option<S::Element>>, ExtrasError> {
     source.timeout(app).map_err(ExtrasError::Failed)?;
+    let started = source.now();
     let extras = source.extras_bar(app).map_err(|code| match code {
         AXError::NoValue | AXError::AttributeUnsupported | AXError::NotImplemented => {
             ExtrasError::Absent(code)
+        }
+        AXError::CannotComplete if source.now().duration_since(started) < REFUSED_AT_ONCE => {
+            ExtrasError::Refused
         }
         code => ExtrasError::Failed(code),
     })?;
@@ -255,20 +264,27 @@ fn app_read<S: ExtrasSource>(
                 resolved: None,
                 frames: Vec::new(),
                 complete: true,
+                background_only: false,
+                refused: false,
             };
         }
         read => read,
     };
     // Only apps with an extras menu bar pay for asking macOS where their bundle id resolves.
     let resolved = bundle.as_deref().and_then(resolve);
-    let Ok(children) = children else {
-        return AppRead {
-            bundle,
-            path,
-            resolved,
-            frames: Vec::new(),
-            complete: false,
-        };
+    let children = match children {
+        Ok(children) => children,
+        Err(error) => {
+            return AppRead {
+                bundle,
+                path,
+                resolved,
+                frames: Vec::new(),
+                complete: false,
+                background_only: false,
+                refused: error == ExtrasError::Refused,
+            };
+        }
     };
     let frames: Vec<Option<Rect>> = children
         .iter()
@@ -280,7 +296,18 @@ fn app_read<S: ExtrasSource>(
         resolved,
         complete: frames.iter().all(Option::is_some),
         frames: frames.into_iter().flatten().collect(),
+        background_only: false,
+        refused: false,
     }
+}
+
+/// A `CannotComplete` faster than this on the first read comes from a process with no
+/// Accessibility server; a hung app takes the whole messaging timeout (0.25 s).
+const REFUSED_AT_ONCE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether macOS runs the process as background-only (no Dock icon, no windows).
+fn background_only(policy: NSApplicationActivationPolicy) -> bool {
+    policy == NSApplicationActivationPolicy::Prohibited
 }
 
 fn timeout(element: &AXUIElement) -> Result<(), AXError> {
@@ -356,6 +383,10 @@ mod tests {
 
     struct FakeAx {
         apps: Vec<FakeApp>,
+        /// How long the `AXExtrasMenuBar` read takes, as a hung app's timeout would.
+        delay: std::time::Duration,
+        /// Fake time spent so far; no real sleeping.
+        spent: std::cell::Cell<std::time::Duration>,
     }
 
     #[derive(Debug, Clone)]
@@ -376,6 +407,7 @@ mod tests {
             let Element::App(index) = app else {
                 return Err(AXError::Failure);
             };
+            self.spent.set(self.spent.get() + self.delay);
             self.apps[*index].0.map(|()| Element::Bar(*index))
         }
 
@@ -387,6 +419,12 @@ mod tests {
                 .1
                 .clone()
                 .map(|frames| frames.into_iter().map(|f| Some(Element::Item(f))).collect())
+        }
+
+        fn now(&self) -> std::time::Instant {
+            // A fixed origin plus the fake time spent, so tests never depend on the real clock.
+            static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            *ORIGIN.get_or_init(std::time::Instant::now) + self.spent.get()
         }
 
         fn frame(&self, element: &Element) -> Option<Rect> {
@@ -428,6 +466,8 @@ mod tests {
             AXError::NotImplemented,
         ] {
             let source = FakeAx {
+                delay: std::time::Duration::ZERO,
+                spent: std::cell::Cell::default(),
                 apps: vec![
                     (Ok(()), Ok(vec![Some(item())])),
                     (Err(code), Ok(Vec::new())),
@@ -443,6 +483,8 @@ mod tests {
                     resolved: None,
                     frames: Vec::new(),
                     complete: true,
+                    background_only: false,
+                    refused: false,
                 },
                 "{code:?}"
             );
@@ -458,6 +500,8 @@ mod tests {
             AXError::CannotComplete,
         ] {
             let source = FakeAx {
+                delay: std::time::Duration::ZERO,
+                spent: std::cell::Cell::default(),
                 apps: vec![(Ok(()), Ok(vec![Some(item())])), (Ok(()), Err(code))],
             };
             let reads = reads(&source);
@@ -471,14 +515,54 @@ mod tests {
     #[test]
     fn a_failed_extras_bar_read_other_than_absent_is_incomplete() {
         let source = FakeAx {
+            delay: std::time::Duration::ZERO,
+            spent: std::cell::Cell::default(),
             apps: vec![(Err(AXError::CannotComplete), Ok(Vec::new()))],
         };
         assert!(!reads(&source)[0].complete);
     }
 
     #[test]
+    fn only_an_immediate_cannot_complete_on_the_first_read_counts_as_refused() {
+        // Review A-3: a process without an Accessibility server answers `CannotComplete` at once;
+        // a hung app answers the same code only after the messaging timeout.
+        let refused = |first: Result<(), AXError>, children, delay| {
+            let source = FakeAx {
+                delay,
+                spent: std::cell::Cell::default(),
+                apps: vec![(first, children)],
+            };
+            let read = reads(&source)[0].clone();
+            assert!(!read.complete);
+            read.refused
+        };
+        let at_once = std::time::Duration::ZERO;
+        assert!(refused(
+            Err(AXError::CannotComplete),
+            Ok(Vec::new()),
+            at_once
+        ));
+        assert!(!refused(
+            Err(AXError::CannotComplete),
+            Ok(Vec::new()),
+            REFUSED_AT_ONCE
+        ));
+        assert!(!refused(Err(AXError::Failure), Ok(Vec::new()), at_once));
+        assert!(!refused(Ok(()), Err(AXError::CannotComplete), at_once));
+    }
+
+    #[test]
+    fn only_the_prohibited_policy_is_background_only() {
+        assert!(background_only(NSApplicationActivationPolicy::Prohibited));
+        assert!(!background_only(NSApplicationActivationPolicy::Regular));
+        assert!(!background_only(NSApplicationActivationPolicy::Accessory));
+    }
+
+    #[test]
     fn an_unreadable_item_frame_makes_the_app_incomplete() {
         let source = FakeAx {
+            delay: std::time::Duration::ZERO,
+            spent: std::cell::Cell::default(),
             apps: vec![(Ok(()), Ok(vec![Some(item()), None]))],
         };
         let read = reads(&source)[0].clone();
@@ -489,6 +573,8 @@ mod tests {
     #[test]
     fn the_resolved_bundle_path_is_asked_only_for_apps_with_extras() {
         let source = FakeAx {
+            delay: std::time::Duration::ZERO,
+            spent: std::cell::Cell::default(),
             apps: vec![
                 (Ok(()), Ok(vec![Some(item())])),
                 (Err(AXError::NoValue), Ok(Vec::new())),
@@ -526,6 +612,8 @@ mod tests {
         use crate::core::native_visibility::{Geometry, Refusal, allow_list};
         let visible = Rect { x: 900.0, ..item() };
         let source = FakeAx {
+            delay: std::time::Duration::ZERO,
+            spent: std::cell::Cell::default(),
             apps: vec![
                 (Ok(()), Ok(vec![Some(visible)])),
                 (Err(AXError::NoValue), Ok(Vec::new())),
@@ -556,6 +644,7 @@ mod tests {
         };
         let geometry = Geometry {
             bars: vec![bar],
+            screens: Vec::new(),
             separator: Rect {
                 x: 500.0,
                 y: 0.0,
