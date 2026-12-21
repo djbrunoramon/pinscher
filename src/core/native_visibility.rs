@@ -118,6 +118,9 @@ pub struct AppRead {
     pub frames: Vec<Rect>,
     /// False when the app or one of its items did not answer, so some sides are unknown.
     pub complete: bool,
+    /// True for a background-only process (no Dock icon, no windows), which macOS does not let
+    /// own status items.
+    pub background_only: bool,
 }
 
 /// Where each display's menu bar and Pinscher's separator are, in Accessibility's global
@@ -250,7 +253,10 @@ pub fn allow_list(
             visible |= side(frame, geometry, separator)? == Some(Side::Visible);
         }
         let bundle = usable(app.bundle.as_deref());
-        let keep = if !app.complete {
+        // A background-only process cannot own status items, so an unanswered read from one
+        // (macOS answers `CannotComplete` at once) leaves no side unknown.
+        let answered = app.complete || (app.background_only && app.frames.is_empty());
+        let keep = if !answered {
             bundle.ok_or(Refusal::UnnamedPartialRead)?
         } else if visible {
             bundle.ok_or(Refusal::UnnamedVisibleItem)?
@@ -786,6 +792,7 @@ mod tests {
             resolved: Some(format!("/Applications/{bundle}.app")),
             frames: vec![frame(x, y)],
             complete: true,
+            background_only: false,
         }
     }
 
@@ -796,6 +803,7 @@ mod tests {
             resolved: bundle.map(|bundle| format!("/Applications/{bundle}.app")),
             frames,
             complete: false,
+            background_only: false,
         }
     }
 
@@ -969,6 +977,50 @@ mod tests {
     }
 
     #[test]
+    fn an_unanswered_background_only_process_without_a_name_is_ignored() {
+        // Regression: on macOS 27, background-only processes such as `universalaccessd` or a
+        // `node` server have no bundle id and answer every Accessibility read with
+        // `CannotComplete`. Counting them as partly read refused native hiding on every collapse.
+        let healthy = item("com.example.healthy", 900.0);
+        let daemon = AppRead {
+            background_only: true,
+            ..partial(None, vec![])
+        };
+        // A named helper that macOS does not resolve (a browser's plugin process) is not kept
+        // either, so it cannot fail the copy check.
+        let helper = AppRead {
+            background_only: true,
+            resolved: None,
+            ..partial(Some("com.example.helper"), vec![])
+        };
+        let hold = allow_list(
+            &[healthy.clone(), daemon, helper.clone(), helper],
+            Some(&geo(500.0)),
+            OWN,
+        )
+        .unwrap();
+        assert_eq!(hold.bundles, ["com.example.healthy", OWN]);
+        // An app that may own status items still refuses when unnamed and unread.
+        assert_eq!(
+            allow_list(
+                &[healthy.clone(), partial(None, vec![])],
+                Some(&geo(500.0)),
+                OWN
+            ),
+            Err(Refusal::UnnamedPartialRead)
+        );
+        // A background-only process with an item it could read is judged by that item.
+        let with_item = AppRead {
+            background_only: true,
+            ..partial(None, vec![frame(900.0, 2.0)])
+        };
+        assert_eq!(
+            allow_list(&[healthy, with_item], Some(&geo(500.0)), OWN),
+            Err(Refusal::UnnamedPartialRead)
+        );
+    }
+
+    #[test]
     fn apps_without_items_are_ignored() {
         let none = AppRead {
             bundle: Some("com.example.none".to_owned()),
@@ -976,6 +1028,7 @@ mod tests {
             resolved: None,
             frames: vec![],
             complete: true,
+            background_only: false,
         };
         let hold = allow_list(
             &[item("com.example.left", 1.0), none],
@@ -1026,6 +1079,7 @@ mod tests {
             resolved: None,
             frames: Vec::new(),
             complete: true,
+            background_only: false,
         };
         let tool = item("com.example.tool", 900.0);
         let copy = empty("com.example.tool", "/Users/someone/Tools/Tool.app");
@@ -1189,6 +1243,7 @@ mod tests {
             resolved: None,
             frames: vec![frame(900.0, 2.0)],
             complete: true,
+            background_only: false,
         }];
         assert_eq!(
             allow_list(&items, Some(&geo(500.0)), OWN),
@@ -1219,6 +1274,7 @@ mod tests {
             resolved: None,
             frames: vec![frame(100.0, 2.0)],
             complete: true,
+            background_only: false,
         }];
         assert_eq!(
             allow_list(&items, Some(&geo(500.0)), OWN).unwrap().bundles,

@@ -5,7 +5,7 @@
 use crate::core::layout::{RawItem, Rect};
 use crate::core::native_visibility::AppRead;
 use crate::platform::permissions;
-use objc2_app_kit::NSWorkspace;
+use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType, CGPoint, CGSize};
 use objc2_foundation::NSString;
@@ -77,13 +77,10 @@ pub fn app_items() -> Vec<AppRead> {
                 .and_then(|url| url.path())
                 .map(|p| p.to_string()),
         );
-        apps.push(app_read(
-            &Ax,
-            &ax_app(owner_pid),
-            bundle,
-            path,
-            resolved_path,
-        ));
+        apps.push(AppRead {
+            background_only: app.activationPolicy() == NSApplicationActivationPolicy::Prohibited,
+            ..app_read(&Ax, &ax_app(owner_pid), bundle, path, resolved_path)
+        });
     }
     apps
 }
@@ -255,6 +252,7 @@ fn app_read<S: ExtrasSource>(
                 resolved: None,
                 frames: Vec::new(),
                 complete: true,
+                background_only: false,
             };
         }
         read => read,
@@ -268,6 +266,7 @@ fn app_read<S: ExtrasSource>(
             resolved,
             frames: Vec::new(),
             complete: false,
+            background_only: false,
         };
     };
     let frames: Vec<Option<Rect>> = children
@@ -280,6 +279,7 @@ fn app_read<S: ExtrasSource>(
         resolved,
         complete: frames.iter().all(Option::is_some),
         frames: frames.into_iter().flatten().collect(),
+        background_only: false,
     }
 }
 
@@ -443,6 +443,7 @@ mod tests {
                     resolved: None,
                     frames: Vec::new(),
                     complete: true,
+                    background_only: false,
                 },
                 "{code:?}"
             );
