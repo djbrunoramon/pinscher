@@ -203,6 +203,11 @@ pub enum Divider {
 /// Length of the hidden always-hidden divider: wide enough for macOS to keep its window on
 /// screen, too narrow to show anything.
 pub const OVERFLOW_DIVIDER_LENGTH: f64 = 1.0;
+/// Refresh ticks (0.5 s each) the hidden divider must stay out of the overflow before it is
+/// shown again.
+pub const OVERFLOW_QUIET_TICKS: u32 = 4;
+/// Longest wait, in ticks, after the divider kept going back into the overflow (about 64 s).
+pub const OVERFLOW_QUIET_MAX_TICKS: u32 = 128;
 
 /// A one-shot collapse request for the platform timer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,7 +224,62 @@ pub struct Bar {
     generation: u64,
     user_expanded: bool,
     revealing_all: bool,
-    divider_hidden: bool,
+    divider: OverflowLatch,
+}
+
+/// Keeps the always-hidden divider hidden while the macOS overflow may still be open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverflowLatch {
+    hidden: bool,
+    /// Ticks in a row the hidden divider stayed out of the overflow.
+    quiet: u32,
+    /// Quiet ticks needed before showing it again.
+    release_after: u32,
+    /// Ticks since the last automatic release, while a return to the overflow still counts as
+    /// "it was open after all".
+    since_release: Option<u32>,
+}
+
+impl Default for OverflowLatch {
+    fn default() -> Self {
+        Self {
+            hidden: false,
+            quiet: 0,
+            release_after: OVERFLOW_QUIET_TICKS,
+            since_release: None,
+        }
+    }
+}
+
+impl OverflowLatch {
+    fn update(&mut self, wanted: Divider, in_system_overflow: bool) -> Divider {
+        if in_system_overflow {
+            if !self.hidden && self.since_release.is_some() {
+                self.release_after = (self.release_after * 2).min(OVERFLOW_QUIET_MAX_TICKS);
+            }
+            self.hidden = true;
+            self.quiet = 0;
+            self.since_release = None;
+            return Divider::Hidden;
+        }
+        if self.hidden {
+            self.quiet += 1;
+            if self.quiet < self.release_after {
+                return Divider::Hidden;
+            }
+            self.hidden = false;
+            self.quiet = 0;
+            self.since_release = Some(0);
+        } else if let Some(ticks) = self.since_release {
+            let ticks = ticks + 1;
+            if ticks >= self.release_after {
+                *self = Self::default();
+            } else {
+                self.since_release = Some(ticks);
+            }
+        }
+        wanted
+    }
 }
 
 impl Default for Bar {
@@ -230,7 +290,7 @@ impl Default for Bar {
             generation: 0,
             user_expanded: false,
             revealing_all: false,
-            divider_hidden: false,
+            divider: OverflowLatch::default(),
         }
     }
 }
@@ -342,16 +402,18 @@ impl Bar {
     ///
     /// That divider is the leftmost Pinscher item, so it is always the first one macOS moves into
     /// its overflow; with the overflow open, even the thin divider would show next to the app
-    /// menus. Once hidden it stays hidden until the bar is next collapsed or expanded: if macOS
-    /// then fits the sliver right of the notch, growing it back would only send it to the
-    /// overflow again and make it blink.
+    /// menus. Once hidden it stays hidden until the bar is next collapsed or expanded, or until it
+    /// stays out of the overflow for [`OVERFLOW_QUIET_TICKS`] refreshes. If macOS only fitted the
+    /// sliver right of the notch and the overflow is still open, the divider goes back into it;
+    /// each such return doubles the wait (up to [`OVERFLOW_QUIET_MAX_TICKS`]), so it never blinks
+    /// on every refresh.
     pub fn overflow_divider(&mut self, wanted: Divider, in_system_overflow: bool) -> Divider {
-        self.divider_hidden |= in_system_overflow;
-        if self.divider_hidden {
-            Divider::Hidden
-        } else {
-            wanted
-        }
+        self.divider.update(wanted, in_system_overflow)
+    }
+
+    /// Forgets that the divider was hidden for the macOS overflow, for a newly created divider.
+    pub fn reset_overflow_divider(&mut self) {
+        self.divider = OverflowLatch::default();
     }
 
     /// Reveals both sections and invalidates outstanding collapse requests.
@@ -400,7 +462,7 @@ impl Bar {
         }
         self.visibility = visibility;
         self.generation = self.generation.wrapping_add(1);
-        self.divider_hidden = false;
+        self.divider = OverflowLatch::default();
         self.user_expanded = visibility == Visibility::Expanded;
         if visibility == Visibility::Collapsed {
             self.revealing_all = false;
@@ -891,6 +953,60 @@ mod tests {
             bar.overflow_divider(Divider::Collapsed, false),
             Divider::Collapsed
         );
+    }
+
+    #[test]
+    fn hidden_divider_comes_back_once_the_overflow_stays_closed() {
+        // Review A-2: after the overflow closes with the bar expanded, the divider must come back
+        // (and push the always-hidden section again) without waiting for the next toggle.
+        let mut bar = Bar::new();
+        assert_eq!(bar.overflow_divider(Divider::Thin, true), Divider::Hidden);
+        for _ in 1..OVERFLOW_QUIET_TICKS {
+            assert_eq!(
+                bar.overflow_divider(Divider::Collapsed, false),
+                Divider::Hidden
+            );
+        }
+        assert_eq!(
+            bar.overflow_divider(Divider::Collapsed, false),
+            Divider::Collapsed
+        );
+        // Still open after all: it went back into the overflow, so the next try waits twice as
+        // long and the divider never blinks every tick.
+        assert_eq!(
+            bar.overflow_divider(Divider::Collapsed, true),
+            Divider::Hidden
+        );
+        for _ in 1..2 * OVERFLOW_QUIET_TICKS {
+            assert_eq!(bar.overflow_divider(Divider::Thin, false), Divider::Hidden);
+        }
+        assert_eq!(bar.overflow_divider(Divider::Thin, false), Divider::Thin);
+        // The wait is capped.
+        for _ in 0..12 {
+            assert_eq!(bar.overflow_divider(Divider::Thin, true), Divider::Hidden);
+            let mut ticks = 1;
+            while bar.overflow_divider(Divider::Thin, false) == Divider::Hidden {
+                ticks += 1;
+            }
+            assert!(ticks <= OVERFLOW_QUIET_MAX_TICKS);
+        }
+        // Once it stays out long enough, the wait goes back to the short one.
+        for _ in 0..OVERFLOW_QUIET_MAX_TICKS {
+            bar.overflow_divider(Divider::Thin, false);
+        }
+        assert_eq!(bar.overflow_divider(Divider::Thin, true), Divider::Hidden);
+        for _ in 1..OVERFLOW_QUIET_TICKS {
+            bar.overflow_divider(Divider::Thin, false);
+        }
+        assert_eq!(bar.overflow_divider(Divider::Thin, false), Divider::Thin);
+    }
+
+    #[test]
+    fn re_enabling_the_divider_starts_it_visible() {
+        let mut bar = Bar::new();
+        assert_eq!(bar.overflow_divider(Divider::Thin, true), Divider::Hidden);
+        bar.reset_overflow_divider();
+        assert_eq!(bar.overflow_divider(Divider::Thin, false), Divider::Thin);
     }
 
     #[test]

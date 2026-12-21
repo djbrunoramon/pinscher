@@ -550,6 +550,8 @@ impl AppDelegate {
 
     fn configure_always_hidden(&self) {
         let enabled = self.ivars().config.borrow().advanced.always_hidden;
+        // A divider created now starts thin, whatever the previous one went through.
+        self.ivars().bar.borrow_mut().reset_overflow_divider();
         if let Some(status_bar) = self.ivars().status_bar.get() {
             status_bar.set_always_hidden(self.mtm(), self.lang(), enabled);
         }
