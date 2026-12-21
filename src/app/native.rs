@@ -98,7 +98,7 @@ impl AppDelegate {
         let mtm = self.mtm();
         // Native hiding never grows a separator.
         status.apply(mtm, None);
-        let _ = status.apply_always_hidden(mtm, super::resting_divider(status, mtm));
+        let _ = status.apply_always_hidden(mtm, self.resting_divider(status));
         if visibility == Visibility::Expanded {
             self.release_native();
             return Some(self.ivars().bar.borrow().visibility() == visibility);
@@ -313,8 +313,7 @@ impl AppDelegate {
         self.ivars().startup_collapse.set(false);
         if let Some(status) = self.ivars().status_bar.get() {
             status.apply(self.mtm(), None);
-            let _ =
-                status.apply_always_hidden(self.mtm(), super::resting_divider(status, self.mtm()));
+            let _ = status.apply_always_hidden(self.mtm(), self.resting_divider(status));
         }
     }
 }
