@@ -177,6 +177,10 @@ trait ExtrasSource {
     /// Every child of the bar; `None` for one that is not an AX element.
     fn children(&self, bar: &Self::Element) -> Result<Vec<Option<Self::Element>>, AXError>;
     fn frame(&self, element: &Self::Element) -> Option<Rect>;
+    /// The clock used to tell an immediate refusal from a timeout.
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
 }
 
 /// The real Accessibility reads.
@@ -220,12 +224,14 @@ fn extras_children<S: ExtrasSource>(
     app: &S::Element,
 ) -> Result<Vec<Option<S::Element>>, ExtrasError> {
     source.timeout(app).map_err(ExtrasError::Failed)?;
-    let started = std::time::Instant::now();
+    let started = source.now();
     let extras = source.extras_bar(app).map_err(|code| match code {
         AXError::NoValue | AXError::AttributeUnsupported | AXError::NotImplemented => {
             ExtrasError::Absent(code)
         }
-        AXError::CannotComplete if started.elapsed() < REFUSED_AT_ONCE => ExtrasError::Refused,
+        AXError::CannotComplete if source.now().duration_since(started) < REFUSED_AT_ONCE => {
+            ExtrasError::Refused
+        }
         code => ExtrasError::Failed(code),
     })?;
     source.timeout(&extras).map_err(ExtrasError::Failed)?;
@@ -379,6 +385,8 @@ mod tests {
         apps: Vec<FakeApp>,
         /// How long the `AXExtrasMenuBar` read takes, as a hung app's timeout would.
         delay: std::time::Duration,
+        /// Fake time spent so far; no real sleeping.
+        spent: std::cell::Cell<std::time::Duration>,
     }
 
     #[derive(Debug, Clone)]
@@ -399,7 +407,7 @@ mod tests {
             let Element::App(index) = app else {
                 return Err(AXError::Failure);
             };
-            std::thread::sleep(self.delay);
+            self.spent.set(self.spent.get() + self.delay);
             self.apps[*index].0.map(|()| Element::Bar(*index))
         }
 
@@ -411,6 +419,12 @@ mod tests {
                 .1
                 .clone()
                 .map(|frames| frames.into_iter().map(|f| Some(Element::Item(f))).collect())
+        }
+
+        fn now(&self) -> std::time::Instant {
+            // A fixed origin plus the fake time spent, so tests never depend on the real clock.
+            static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            *ORIGIN.get_or_init(std::time::Instant::now) + self.spent.get()
         }
 
         fn frame(&self, element: &Element) -> Option<Rect> {
@@ -453,6 +467,7 @@ mod tests {
         ] {
             let source = FakeAx {
                 delay: std::time::Duration::ZERO,
+                spent: std::cell::Cell::default(),
                 apps: vec![
                     (Ok(()), Ok(vec![Some(item())])),
                     (Err(code), Ok(Vec::new())),
@@ -486,6 +501,7 @@ mod tests {
         ] {
             let source = FakeAx {
                 delay: std::time::Duration::ZERO,
+                spent: std::cell::Cell::default(),
                 apps: vec![(Ok(()), Ok(vec![Some(item())])), (Ok(()), Err(code))],
             };
             let reads = reads(&source);
@@ -500,6 +516,7 @@ mod tests {
     fn a_failed_extras_bar_read_other_than_absent_is_incomplete() {
         let source = FakeAx {
             delay: std::time::Duration::ZERO,
+            spent: std::cell::Cell::default(),
             apps: vec![(Err(AXError::CannotComplete), Ok(Vec::new()))],
         };
         assert!(!reads(&source)[0].complete);
@@ -512,6 +529,7 @@ mod tests {
         let refused = |first: Result<(), AXError>, children, delay| {
             let source = FakeAx {
                 delay,
+                spent: std::cell::Cell::default(),
                 apps: vec![(first, children)],
             };
             let read = reads(&source)[0].clone();
@@ -544,6 +562,7 @@ mod tests {
     fn an_unreadable_item_frame_makes_the_app_incomplete() {
         let source = FakeAx {
             delay: std::time::Duration::ZERO,
+            spent: std::cell::Cell::default(),
             apps: vec![(Ok(()), Ok(vec![Some(item()), None]))],
         };
         let read = reads(&source)[0].clone();
@@ -555,6 +574,7 @@ mod tests {
     fn the_resolved_bundle_path_is_asked_only_for_apps_with_extras() {
         let source = FakeAx {
             delay: std::time::Duration::ZERO,
+            spent: std::cell::Cell::default(),
             apps: vec![
                 (Ok(()), Ok(vec![Some(item())])),
                 (Err(AXError::NoValue), Ok(Vec::new())),
@@ -593,6 +613,7 @@ mod tests {
         let visible = Rect { x: 900.0, ..item() };
         let source = FakeAx {
             delay: std::time::Duration::ZERO,
+            spent: std::cell::Cell::default(),
             apps: vec![
                 (Ok(()), Ok(vec![Some(visible)])),
                 (Err(AXError::NoValue), Ok(Vec::new())),
