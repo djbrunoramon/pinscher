@@ -411,6 +411,17 @@ impl Bar {
         self.divider.update(wanted, in_system_overflow)
     }
 
+    /// The divider at rest (thin) outside the refresh: hidden while the overflow shows it or the
+    /// latch holds. Only reads the latch.
+    #[must_use]
+    pub fn resting_divider(&self, in_system_overflow: bool) -> Divider {
+        if in_system_overflow || self.divider.hidden {
+            Divider::Hidden
+        } else {
+            Divider::Thin
+        }
+    }
+
     /// Forgets that the divider was hidden for the macOS overflow, for a newly created divider.
     pub fn reset_overflow_divider(&mut self) {
         self.divider = OverflowLatch::default();
@@ -999,6 +1010,24 @@ mod tests {
             bar.overflow_divider(Divider::Thin, false);
         }
         assert_eq!(bar.overflow_divider(Divider::Thin, false), Divider::Thin);
+    }
+
+    #[test]
+    fn reading_the_divider_outside_the_refresh_does_not_count_as_a_tick() {
+        // Review N-2: only the 0.5 s refresh advances the latch; recovery, collapse and native
+        // paths only read it.
+        let mut bar = Bar::new();
+        assert_eq!(bar.overflow_divider(Divider::Thin, true), Divider::Hidden);
+        for _ in 0..10 * OVERFLOW_QUIET_TICKS {
+            assert_eq!(bar.resting_divider(false), Divider::Hidden);
+        }
+        for _ in 1..OVERFLOW_QUIET_TICKS {
+            assert_eq!(bar.overflow_divider(Divider::Thin, false), Divider::Hidden);
+        }
+        assert_eq!(bar.overflow_divider(Divider::Thin, false), Divider::Thin);
+        assert_eq!(bar.resting_divider(false), Divider::Thin);
+        // Seen in the overflow, it is hidden at once even before the next refresh.
+        assert_eq!(bar.resting_divider(true), Divider::Hidden);
     }
 
     #[test]

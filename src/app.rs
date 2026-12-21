@@ -610,10 +610,7 @@ impl AppDelegate {
     /// overflow shows it next to the app menus.
     fn resting_divider(&self, status: &StatusBar) -> Divider {
         let in_overflow = status.always_hidden_in_system_overflow(self.mtm());
-        self.ivars()
-            .bar
-            .borrow_mut()
-            .overflow_divider(Divider::Thin, in_overflow)
+        self.ivars().bar.borrow().resting_divider(in_overflow)
     }
 
     fn revalidate_geometry(&self, change: Change) {
